@@ -1,0 +1,76 @@
+namespace openpgp
+
+test "aes: FIPS 197 AES-128 & AES-256, RFC 3394 key wrap, and OpenPGP CFB" {
+    let k128 = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f")?
+    let pt_v = std.enc.hex_decode_vec("00112233445566778899aabbccddeeff")?
+    let pt: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { pt[i] = pt_v[i] }
+    let a128 = AesKey.new(k128.view_of())?
+    let ct128 = a128.encrypt_block(pt)
+    assert std.enc.hex_str(ct128) == "69c4e0d86a7b0430d8cdb78070b4c55a"
+    assert a128.decrypt_block(ct128) == pt
+
+    let k256 = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+    let a256 = AesKey.new(k256.view_of())?
+    let ct256 = a256.encrypt_block(pt)
+    assert std.enc.hex_str(ct256) == "8ea2b7ca516745bfeafc49904b496089"
+    assert a256.decrypt_block(ct256) == pt
+
+    let kek = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f")?
+    let data = std.enc.hex_decode_vec("00112233445566778899aabbccddeeff")?
+    let wrapped = aes_key_wrap(kek.view_of(), data.view_of())?
+    assert std.enc.hex_str(wrapped.view_of()) == "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5"
+    let unwrapped = aes_key_unwrap(kek.view_of(), wrapped.view_of())?
+    assert unwrapped == data
+
+    let msg = std.bytes.of_str("Hello OpenPGP in pure Blood!")
+    let cfb = aes_cfb_encrypt_zero_iv(k128.view_of(), msg.view_of())?
+    let dec = aes_cfb_decrypt_zero_iv(k128.view_of(), cfb.view_of())?
+    assert dec == msg
+}
+
+test "openpgp: Ed25519+Cv25519 keygen, serialize/parse, armor, encrypt+sign, decrypt+verify" {
+    provide { std.sys.Host } {
+        let alice = pgp_generate_keypair("alice@example.org", 1798043685u32)?
+        let bob = pgp_generate_keypair("bob@example.org", 1798043685u32)?
+        let eve = pgp_generate_keypair("eve@example.org", 1798043685u32)?
+
+        let alice_sk2 = pgp_parse_secret_key(alice.raw_secret_bytes.view_of())?
+        assert alice_sk2.primary_fpr == alice.primary_fpr
+        assert alice_sk2.sub_fpr == alice.sub_fpr
+        assert alice_sk2.user_id == "<alice@example.org>"
+
+        let bob_pub = pgp_parse_public_key(bob.raw_public_bytes.view_of())?
+        assert bob_pub.primary_fpr == bob.primary_fpr
+        assert bob_pub.sub_fpr == bob.sub_fpr
+        assert bob_pub.has_subkey
+
+        let payload = std.bytes.of_str("Subject: hello\r\n\r\nMeet in the kitchen at 7pm!")
+        let recips: Vec<PgpPublicKey> = [bob_pub]
+        let cipher_bin = pgp_encrypt_and_sign(alice, recips.view_of(), payload.view_of(), 1798043700u32, true)?
+        let armored = pgp_armor_encode("PGP MESSAGE", cipher_bin.view_of())
+        let unarmored = pgp_armor_decode(armored)?
+        assert unarmored == cipher_bin
+
+        // Bob decrypts and verifies Alice's Ed25519 signature
+        let alice_pub = pgp_parse_public_key(alice.raw_public_bytes.view_of())?
+        let dec = pgp_decrypt_and_verify(bob, unarmored.view_of(), .Some(alice_pub.clone()))?
+        assert dec.encrypted
+        assert dec.signed
+        assert dec.verified
+        assert dec.plaintext == payload
+
+        // Alice can decrypt her own copy (encrypt_to_self = true)
+        let dec_self = pgp_decrypt_and_verify(alice, unarmored.view_of(), .Some(alice.public_key()))?
+        assert dec_self.verified
+        assert dec_self.plaintext == payload
+
+        // Eve cannot decrypt Bob's ciphertext
+        let eve_res = try pgp_decrypt_and_verify(eve, unarmored.view_of(), .Some(alice_pub))
+        assert eve_res is .Err(_)
+
+        // Wrong expected signer key fails signature verification
+        let dec_wrong_signer = pgp_decrypt_and_verify(bob, unarmored.view_of(), .Some(eve.public_key()))?
+        assert !dec_wrong_signer.verified
+    }
+}

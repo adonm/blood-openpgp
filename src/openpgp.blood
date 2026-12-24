@@ -1,0 +1,1490 @@
+/// Pure-Blood OpenPGP v4 (RFC 4880 + RFC 6637 + RFC 9580 SEIPD v1/v2) for Delta Chat / Autocrypt.
+/// Supports Ed25519 (algo 22) signing and Curve25519 ECDH (algo 18) encryption with zero FFI.
+namespace openpgp
+
+/// OpenPGP parsing, crypto, or verification error.
+@derive(std.Eq, std.Show)
+pub struct PgpError {
+    pub msg: str,
+}
+
+// OpenPGP packet tags
+pub const PGP_TAG_PKESK: u8 = 1u8
+pub const PGP_TAG_SIG: u8 = 2u8
+pub const PGP_TAG_ONE_PASS_SIG: u8 = 4u8
+pub const PGP_TAG_SECRET_KEY: u8 = 5u8
+pub const PGP_TAG_PUBLIC_KEY: u8 = 6u8
+pub const PGP_TAG_SECRET_SUBKEY: u8 = 7u8
+pub const PGP_TAG_COMPRESSED: u8 = 8u8
+pub const PGP_TAG_LITERAL: u8 = 11u8
+pub const PGP_TAG_USER_ID: u8 = 13u8
+pub const PGP_TAG_PUBLIC_SUBKEY: u8 = 14u8
+pub const PGP_TAG_SEIPD: u8 = 18u8
+pub const PGP_TAG_MDC: u8 = 19u8
+
+// Algorithms
+pub const PGP_ALGO_ECDH: u8 = 18u8
+pub const PGP_ALGO_EDDSA: u8 = 22u8
+pub const PGP_SYM_AES128: u8 = 7u8
+pub const PGP_SYM_AES192: u8 = 8u8
+pub const PGP_SYM_AES256: u8 = 9u8
+pub const PGP_HASH_SHA256: u8 = 8u8
+pub const PGP_HASH_SHA512: u8 = 10u8
+pub const PGP_COMP_NONE: u8 = 0u8
+pub const PGP_COMP_ZIP: u8 = 1u8
+pub const PGP_COMP_ZLIB: u8 = 2u8
+
+priv const OID_ED25519: [u8; 9] = [0x2bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0xdau8, 0x47u8, 0x0fu8, 0x01u8]
+priv const OID_CV25519: [u8; 10] = [0x2bu8, 0x06u8, 0x01u8, 0x04u8, 0x01u8, 0x97u8, 0x55u8, 0x01u8, 0x05u8, 0x01u8]
+
+/// Parsed OpenPGP v4 public key bundle (Ed25519 primary + Curve25519 ECDH subkey).
+pub struct PgpPublicKey {
+    pub raw_bytes: Vec<u8>,
+    pub primary_pub: [u8; 32],
+    pub primary_fpr: [u8; 20],
+    pub primary_created: u32,
+    pub sub_pub: [u8; 32],
+    pub sub_fpr: [u8; 20],
+    pub sub_created: u32,
+    pub sub_kdf_hash: u8,
+    pub sub_kdf_sym: u8,
+    pub has_subkey: bool,
+    pub user_id: str,
+}
+
+/// Parsed OpenPGP v4 secret key bundle (Ed25519 primary + Curve25519 ECDH subkey).
+pub struct PgpSecretKey {
+    pub raw_secret_bytes: Vec<u8>,
+    pub raw_public_bytes: Vec<u8>,
+    pub primary_seed: [u8; 32],
+    pub primary_pub: [u8; 32],
+    pub primary_fpr: [u8; 20],
+    pub primary_created: u32,
+    pub sub_scalar_le: [u8; 32],
+    pub sub_pub: [u8; 32],
+    pub sub_fpr: [u8; 20],
+    pub sub_created: u32,
+    pub sub_kdf_hash: u8,
+    pub sub_kdf_sym: u8,
+    pub user_id: str,
+}
+
+/// Result of decrypting (and optionally verifying) an OpenPGP message.
+pub struct PgpDecrypted {
+    pub plaintext: Vec<u8>,
+    pub encrypted: bool,
+    pub signed: bool,
+    pub verified: bool,
+    pub signer_key_id: Option<[u8; 8]>,
+}
+
+priv struct PgpPacket {
+    tag: u8,
+    body: Vec<u8>,
+}
+
+// ---- Helpers ----------------------------------------------------------------
+
+/// Returns uppercase 40-character hex representation of a 20-byte v4 fingerprint.
+pub fn pgp_fingerprint_hex(fpr: [u8; 20]) -> str {
+    std.text.upper(std.enc.hex_str(fpr))
+}
+
+/// Returns the 8-byte key ID (last 8 bytes of a v4 fingerprint).
+pub fn pgp_key_id(fpr: [u8; 20]) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 {
+        out[i] = fpr[12u64 + i]
+    }
+    out
+}
+
+priv fn read_u16_be(b: [u8], pos: u64) -> u16 {
+    ((b[pos].to_u16()) << 8u16) | b[pos + 1u64].to_u16()
+}
+
+priv fn read_u32_be(b: [u8], pos: u64) -> u32 {
+    ((b[pos].to_u32()) << 24u32)
+        | ((b[pos + 1u64].to_u32()) << 16u32)
+        | ((b[pos + 2u64].to_u32()) << 8u32)
+        | b[pos + 3u64].to_u32()
+}
+
+priv fn push_mpi(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let start: u64 = 0u64
+    while start < bytes.len() && bytes[start] == 0u8 {
+        start += 1u64
+    }
+    if start == bytes.len() {
+        out.push_u16_be(0u16)
+        return
+    }
+    let first = bytes[start]
+    let top_bits: u64 = if first >= 128u8 {
+        8u64
+    } else if first >= 64u8 {
+        7u64
+    } else if first >= 32u8 {
+        6u64
+    } else if first >= 16u8 {
+        5u64
+    } else if first >= 8u8 {
+        4u64
+    } else if first >= 4u8 {
+        3u64
+    } else if first >= 2u8 {
+        2u64
+    } else {
+        1u64
+    }
+    let bits = (bytes.len() - start - 1u64) * 8u64 + top_bits
+    out.push_u16_be(bits.to_u16())
+    out.push_bytes(bytes[start..bytes.len()])
+}
+
+priv fn read_mpi(b: [u8], mut pos: u64) -> Vec<u8> fails { PgpError } {
+    if pos + 2u64 > b.len() {
+        fail PgpError { msg: "truncated MPI header" }
+    }
+    let bits = read_u16_be(b, pos).to_u64()
+    pos += 2u64
+    let nbytes = (bits + 7u64) / 8u64
+    if pos + nbytes > b.len() {
+        fail PgpError { msg: "truncated MPI body" }
+    }
+    let out = std.bytes.Bytes.with_capacity(nbytes)
+    out.push_bytes(b[pos..(pos + nbytes)])
+    pos += nbytes
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn left_pad_32(src: [u8]) -> [u8; 32] fails { PgpError } {
+    if src.len() > 32u64 {
+        fail PgpError { msg: "scalar/coordinate exceeds 32 bytes" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let off = 32u64 - src.len()
+    for i in 0u64..src.len() {
+        out[off + i] = src[i]
+    }
+    out
+}
+
+priv fn reverse_32(src: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = src[31u64 - i]
+    }
+    out
+}
+
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn v4_fingerprint_from_pub_body(pub_body: [u8]) -> [u8; 20] {
+    let buf = std.bytes.Bytes.with_capacity(3u64 + pub_body.len())
+    buf.push_byte(0x99u8)
+    buf.push_u16_be(pub_body.len().to_u16())
+    buf.push_bytes(pub_body)
+    std.crypto.sha1(buf.view_of())
+}
+
+// ---- Packet encoding & decoding (RFC 4880 §4.2) -----------------------------
+
+priv fn push_new_packet(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(0xc0u8 | (tag & 0x3fu8))
+    let n = body.len()
+    if n < 192u64 {
+        out.push_byte(n.to_u8())
+    } else if n < 8384u64 {
+        let adj = n - 192u64
+        out.push_byte(((adj >> 8u64) + 192u64).to_u8())
+        out.push_byte((adj & 0xffu64).to_u8())
+    } else {
+        out.push_byte(255u8)
+        out.push_u32_be(n.to_u32())
+    }
+    out.push_bytes(body)
+}
+
+priv fn parse_packets(data: [u8]) -> Vec<PgpPacket> fails { PgpError } {
+    let pkts: Vec<PgpPacket> = []
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos < n {
+        let hdr = data[pos]
+        if (hdr & 0x80u8) == 0u8 {
+            fail PgpError { msg: "invalid OpenPGP packet header byte" }
+        }
+        pos += 1u64
+        if (hdr & 0x40u8) != 0u8 {
+            // New packet format (supports partial body lengths 224..254)
+            let tag = hdr & 0x3fu8
+            let body = std.bytes.Bytes.new()
+            loop {
+                if pos >= n {
+                    fail PgpError { msg: "truncated new-format packet length" }
+                }
+                let l0 = data[pos].to_u64()
+                pos += 1u64
+                if l0 < 192u64 {
+                    if pos + l0 > n { fail PgpError { msg: "truncated packet body" } }
+                    body.push_bytes(data[pos..(pos + l0)])
+                    pos += l0
+                    break
+                } else if l0 < 224u64 {
+                    if pos >= n { fail PgpError { msg: "truncated 2-byte packet length" } }
+                    let l1 = data[pos].to_u64()
+                    pos += 1u64
+                    let plen = ((l0 - 192u64) << 8u64) + l1 + 192u64
+                    if pos + plen > n { fail PgpError { msg: "truncated packet body" } }
+                    body.push_bytes(data[pos..(pos + plen)])
+                    pos += plen
+                    break
+                } else if l0 == 255u64 {
+                    if pos + 4u64 > n { fail PgpError { msg: "truncated 5-byte packet length" } }
+                    let plen = read_u32_be(data, pos).to_u64()
+                    pos += 4u64
+                    if pos + plen > n { fail PgpError { msg: "truncated packet body" } }
+                    body.push_bytes(data[pos..(pos + plen)])
+                    pos += plen
+                    break
+                } else {
+                    // Partial body length: 1 << (l0 & 0x1f)
+                    let shift = l0 & 0x1fu64
+                    if shift > 30u64 { fail PgpError { msg: "partial packet chunk too large" } }
+                    let chunk = 1u64 << shift
+                    if pos + chunk > n { fail PgpError { msg: "truncated partial packet chunk" } }
+                    body.push_bytes(data[pos..(pos + chunk)])
+                    pos += chunk
+                }
+            }
+            pkts.push(PgpPacket { tag, body: std.bytes.Bytes.into_vec(move body) })
+        } else {
+            // Old packet format
+            let tag = (hdr >> 2u8) & 0x0fu8
+            let ltype = hdr & 0x03u8
+            let plen: u64 = if ltype == 0u8 {
+                if pos >= n { fail PgpError { msg: "truncated old-format 1-byte len" } }
+                let v = data[pos].to_u64()
+                pos += 1u64
+                v
+            } else if ltype == 1u8 {
+                if pos + 2u64 > n { fail PgpError { msg: "truncated old-format 2-byte len" } }
+                let v = read_u16_be(data, pos).to_u64()
+                pos += 2u64
+                v
+            } else if ltype == 2u8 {
+                if pos + 4u64 > n { fail PgpError { msg: "truncated old-format 4-byte len" } }
+                let v = read_u32_be(data, pos).to_u64()
+                pos += 4u64
+                v
+            } else {
+                n - pos
+            }
+            if pos + plen > n { fail PgpError { msg: "truncated old-format packet body" } }
+            let body = std.bytes.Bytes.with_capacity(plen)
+            body.push_bytes(data[pos..(pos + plen)])
+            pos += plen
+            pkts.push(PgpPacket { tag, body: std.bytes.Bytes.into_vec(move body) })
+        }
+    }
+    pkts
+}
+
+// ---- ASCII Armor & CRC-24 (RFC 4880 §6) -------------------------------------
+
+priv fn pgp_crc24(data: [u8]) -> u32 {
+    let crc: u32 = 0x00b704ceu32
+    for i in 0u64..data.len() {
+        crc = crc ^ ((data[i].to_u32()) << 16u32)
+        for _ in 0u64..8u64 {
+            crc = crc << 1u32
+            if (crc & 0x01000000u32) != 0u32 {
+                crc = crc ^ 0x01864cfbu32
+            }
+        }
+    }
+    crc & 0x00ffffffu32
+}
+
+/// Encodes binary OpenPGP packets as ASCII-armored text (`label` e.g. `"PGP MESSAGE"`).
+pub fn pgp_armor_encode(label: str, data: [u8]) -> str {
+    let b64 = std.enc.base64_str(data, .Standard)
+    let crc = pgp_crc24(data)
+    let crc_bytes: [u8; 3] = [
+        ((crc >> 16u32) & 0xffu32).to_u8(),
+        ((crc >> 8u32) & 0xffu32).to_u8(),
+        (crc & 0xffu32).to_u8(),
+    ]
+    let crc_b64 = std.enc.base64_str(crc_bytes, .Standard)
+    let out = std.bytes.Bytes.with_capacity(b64.len() + 128u64)
+    out.push_str("-----BEGIN ")
+    out.push_str(label)
+    out.push_str("-----\r\n\r\n")
+    let pos: u64 = 0u64
+    let blen = b64.len()
+    while pos < blen {
+        let end = if pos + 64u64 < blen { pos + 64u64 } else { blen }
+        let line: view str = b64[pos..end]
+        out.push_str(line.to_owned())
+        out.push_str("\r\n")
+        pos = end
+    }
+    out.push_byte('=')
+    out.push_str(crc_b64)
+    out.push_str("\r\n-----END ")
+    out.push_str(label)
+    out.push_str("-----\r\n")
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Decodes ASCII-armored OpenPGP text back to raw binary packets (verifying optional CRC-24).
+pub fn pgp_armor_decode(armored: str) -> Vec<u8> fails { PgpError } {
+    let lines = armored.lines()
+    let in_body = false
+    let past_headers = false
+    let b64_buf = std.bytes.Bytes.new()
+    let crc_opt: Option<str> = .None
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if !in_body {
+            if line.starts_with("-----BEGIN PGP ") && line.ends_with("-----") {
+                in_body = true
+            }
+            continue
+        }
+        if line.starts_with("-----END PGP ") {
+            break
+        }
+        if !past_headers {
+            if line.is_empty() {
+                past_headers = true
+            }
+            continue
+        }
+        if line.starts_with("=") {
+            let tail: view str = line[1u64..line.len()]
+            crc_opt = .Some(tail.to_owned())
+            continue
+        }
+        if !line.is_empty() {
+            b64_buf.push_str(line)
+        }
+    }
+    if b64_buf.is_empty() {
+        fail PgpError { msg: "empty OpenPGP armored payload" }
+    }
+    let decoded = match (try std.enc.base64_decode_vec(b64_buf.view_of(), .Standard)) {
+        .Ok(v) => v,
+        .Err(_) => fail PgpError { msg: "invalid base64 in OpenPGP armor" },
+    }
+    if crc_opt is .Some(crc_str) {
+        let crc_in = std.bytes.of_str(crc_str)
+        let crc_raw = match (try std.enc.base64_decode_vec(crc_in.view_of(), .Standard)) {
+            .Ok(v) => v,
+            .Err(_) => fail PgpError { msg: "invalid CRC-24 base64 in OpenPGP armor" },
+        }
+        if crc_raw.len() == 3u64 {
+            let got = ((crc_raw[0].to_u32()) << 16u32) | ((crc_raw[1].to_u32()) << 8u32) | crc_raw[2].to_u32()
+            let want = pgp_crc24(decoded.view_of())
+            if got != want {
+                fail PgpError { msg: "OpenPGP armor CRC-24 mismatch" }
+            }
+        }
+    }
+    decoded
+}
+
+// ---- Key construction, parsing & serialization ------------------------------
+
+priv fn build_ed25519_pub_body(created: u32, pub_key: [u8; 32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(4u8) // v4
+    b.push_u32_be(created)
+    b.push_byte(PGP_ALGO_EDDSA)
+    b.push_byte(OID_ED25519.len().to_u8())
+    b.push_bytes(OID_ED25519)
+    let point: [u8; 33] = [0u8; 33]
+    point[0] = 0x40u8
+    for i in 0u64..32u64 { point[1u64 + i] = pub_key[i] }
+    push_mpi(mut b, point)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_cv25519_pub_body(created: u32, pub_key: [u8; 32], kdf_hash: u8, kdf_sym: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_byte(4u8)
+    b.push_u32_be(created)
+    b.push_byte(PGP_ALGO_ECDH)
+    b.push_byte(OID_CV25519.len().to_u8())
+    b.push_bytes(OID_CV25519)
+    let point: [u8; 33] = [0u8; 33]
+    point[0] = 0x40u8
+    for i in 0u64..32u64 { point[1u64 + i] = pub_key[i] }
+    push_mpi(mut b, point)
+    // KDF parameters: len=3, reserved=1, hash_algo, sym_algo
+    b.push_byte(3u8)
+    b.push_byte(1u8)
+    b.push_byte(kdf_hash)
+    b.push_byte(kdf_sym)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn push_subpacket(mut out: std.bytes.Bytes, stype: u8, payload: [u8]) {
+    let slen = 1u64 + payload.len()
+    if slen < 192u64 {
+        out.push_byte(slen.to_u8())
+    } else {
+        let adj = slen - 192u64
+        out.push_byte(((adj >> 8u64) + 192u64).to_u8())
+        out.push_byte((adj & 0xffu64).to_u8())
+    }
+    out.push_byte(stype)
+    out.push_bytes(payload)
+}
+
+priv fn build_v4_ed25519_sig(
+    sig_type: u8,
+    preimage_prefix: [u8],
+    hashed_subs: [u8],
+    unhashed_subs: [u8],
+    ed_seed: [u8; 32],
+) -> Vec<u8> {
+    let hdr = std.bytes.Bytes.with_capacity(6u64 + hashed_subs.len())
+    hdr.push_byte(4u8) // v4
+    hdr.push_byte(sig_type)
+    hdr.push_byte(PGP_ALGO_EDDSA)
+    hdr.push_byte(PGP_HASH_SHA256)
+    hdr.push_u16_be(hashed_subs.len().to_u16())
+    hdr.push_bytes(hashed_subs)
+
+    let hash_in = std.bytes.Bytes.with_capacity(preimage_prefix.len() + hdr.len() + 6u64)
+    hash_in.push_bytes(preimage_prefix)
+    hash_in.push_bytes(hdr.view_of())
+    hash_in.push_byte(4u8)
+    hash_in.push_byte(0xffu8)
+    hash_in.push_u32_be(hdr.len().to_u32())
+
+    let digest = std.crypto.sha256(hash_in.view_of())
+    let sig64 = std.crypto.ed25519_sign_bytes(ed_seed, digest)
+
+    let pkt = std.bytes.Bytes.with_capacity(hdr.len() + 2u64 + unhashed_subs.len() + 74u64)
+    pkt.push_bytes(hdr.view_of())
+    pkt.push_u16_be(unhashed_subs.len().to_u16())
+    pkt.push_bytes(unhashed_subs)
+    pkt.push_byte(digest[0])
+    pkt.push_byte(digest[1])
+    let r_part: [u8; 32] = [0u8; 32]
+    let s_part: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        r_part[i] = sig64[i]
+        s_part[i] = sig64[32u64 + i]
+    }
+    push_mpi(mut pkt, r_part)
+    push_mpi(mut pkt, s_part)
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+priv fn append_secret_mpi_s2k0(mut out: std.bytes.Bytes, scalar: [u8; 32]) {
+    out.push_byte(0u8) // S2K usage = 0 (unencrypted)
+    let mpi_buf = std.bytes.Bytes.with_capacity(34u64)
+    push_mpi(mut mpi_buf, scalar)
+    let mv = mpi_buf.view_of()
+    let csum: u32 = 0u32
+    for i in 0u64..mv.len() {
+        csum = (csum + mv[i].to_u32()) & 0xffffu32
+    }
+    out.push_bytes(mv)
+    out.push_u16_be(csum.to_u16())
+}
+
+/// Generates a fresh OpenPGP v4 Ed25519 + Curve25519 ECDH keypair suitable for Delta Chat / Autocrypt.
+pub fn pgp_generate_keypair(email: str, created_unix_s: u32) -> PgpSecretKey
+    needs { std.sys.Random }
+    fails { PgpError } {
+    let ed_seed = match (try std.sys.Random.bytes(32u64)) {
+        .Ok(v) if v.len() == 32u64 => {
+            let a: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 { a[i] = v[i] }
+            a
+        }
+        _ => fail PgpError { msg: "CSPRNG failed for Ed25519 seed" },
+    }
+    let x_scalar = match (try std.sys.Random.bytes(32u64)) {
+        .Ok(v) if v.len() == 32u64 => {
+            let a: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 { a[i] = v[i] }
+            // RFC 7748 clamping
+            a[0] = a[0] & 248u8
+            a[31] = (a[31] & 127u8) | 64u8
+            a
+        }
+        _ => fail PgpError { msg: "CSPRNG failed for X25519 scalar" },
+    }
+
+    let ed_pub = std.crypto.ed25519_public(ed_seed)
+    let x_pub = std.crypto.x25519_public(x_scalar)
+    let pub_body = build_ed25519_pub_body(created_unix_s, ed_pub)
+    let sub_body = build_cv25519_pub_body(created_unix_s, x_pub, PGP_HASH_SHA256, PGP_SYM_AES128)
+    let primary_fpr = v4_fingerprint_from_pub_body(pub_body.view_of())
+    let sub_fpr = v4_fingerprint_from_pub_body(sub_body.view_of())
+    let issuer_id = pgp_key_id(primary_fpr)
+
+    let uid = if email.starts_with("<") { email.clone() } else { "<${email}>" }
+    let uid_bytes = std.bytes.of_str(uid)
+
+    // Self-signature (0x13) over primary key + UID
+    let created_be: [u8; 4] = [
+        ((created_unix_s >> 24u32) & 0xffu32).to_u8(),
+        ((created_unix_s >> 16u32) & 0xffu32).to_u8(),
+        ((created_unix_s >> 8u32) & 0xffu32).to_u8(),
+        (created_unix_s & 0xffu32).to_u8(),
+    ]
+    let issuer_fpr_val: [u8; 21] = [0u8; 21]
+    issuer_fpr_val[0] = 4u8
+    for i in 0u64..20u64 { issuer_fpr_val[1u64 + i] = primary_fpr[i] }
+
+    let self_hashed = std.bytes.Bytes.new()
+    push_subpacket(mut self_hashed, 33u8, issuer_fpr_val)
+    push_subpacket(mut self_hashed, 2u8, created_be)
+    push_subpacket(mut self_hashed, 27u8, [0x03u8]) // Certify + Sign
+    push_subpacket(mut self_hashed, 11u8, [PGP_SYM_AES128, PGP_SYM_AES256]) // Preferred symmetric
+    push_subpacket(mut self_hashed, 21u8, [PGP_HASH_SHA256, PGP_HASH_SHA512]) // Preferred hash
+    push_subpacket(mut self_hashed, 22u8, [PGP_COMP_ZLIB, PGP_COMP_ZIP]) // Preferred compression
+    push_subpacket(mut self_hashed, 30u8, [0x01u8]) // Features: MDC
+
+    let unhashed = std.bytes.Bytes.new()
+    push_subpacket(mut unhashed, 16u8, issuer_id)
+
+    let self_prefix = std.bytes.Bytes.new()
+    self_prefix.push_byte(0x99u8)
+    self_prefix.push_u16_be(pub_body.len().to_u16())
+    self_prefix.push_bytes(pub_body.view_of())
+    self_prefix.push_byte(0xb4u8)
+    self_prefix.push_u32_be(uid_bytes.len().to_u32())
+    self_prefix.push_bytes(uid_bytes.view_of())
+    let self_sig = build_v4_ed25519_sig(0x13u8, self_prefix.view_of(), self_hashed.view_of(), unhashed.view_of(), ed_seed)
+
+    // Subkey binding signature (0x18)
+    let sub_hashed = std.bytes.Bytes.new()
+    push_subpacket(mut sub_hashed, 33u8, issuer_fpr_val)
+    push_subpacket(mut sub_hashed, 2u8, created_be)
+    push_subpacket(mut sub_hashed, 27u8, [0x0cu8]) // Encrypt comms + storage
+
+    let sub_prefix = std.bytes.Bytes.new()
+    sub_prefix.push_byte(0x99u8)
+    sub_prefix.push_u16_be(pub_body.len().to_u16())
+    sub_prefix.push_bytes(pub_body.view_of())
+    sub_prefix.push_byte(0x99u8)
+    sub_prefix.push_u16_be(sub_body.len().to_u16())
+    sub_prefix.push_bytes(sub_body.view_of())
+    let sub_sig = build_v4_ed25519_sig(0x18u8, sub_prefix.view_of(), sub_hashed.view_of(), unhashed.view_of(), ed_seed)
+
+    // Transferable Public Key
+    let pub_wire = std.bytes.Bytes.new()
+    push_new_packet(mut pub_wire, PGP_TAG_PUBLIC_KEY, pub_body.view_of())
+    push_new_packet(mut pub_wire, PGP_TAG_USER_ID, uid_bytes.view_of())
+    push_new_packet(mut pub_wire, PGP_TAG_SIG, self_sig.view_of())
+    push_new_packet(mut pub_wire, PGP_TAG_PUBLIC_SUBKEY, sub_body.view_of())
+    push_new_packet(mut pub_wire, PGP_TAG_SIG, sub_sig.view_of())
+
+    // Transferable Secret Key (OpenPGP RFC 6637 stores Cv25519 scalar big-endian in MPI)
+    let sec_primary_body = std.bytes.Bytes.new()
+    sec_primary_body.push_bytes(pub_body.view_of())
+    append_secret_mpi_s2k0(mut sec_primary_body, ed_seed)
+
+    let sec_sub_body = std.bytes.Bytes.new()
+    sec_sub_body.push_bytes(sub_body.view_of())
+    append_secret_mpi_s2k0(mut sec_sub_body, reverse_32(x_scalar))
+
+    let sec_wire = std.bytes.Bytes.new()
+    push_new_packet(mut sec_wire, PGP_TAG_SECRET_KEY, sec_primary_body.view_of())
+    push_new_packet(mut sec_wire, PGP_TAG_USER_ID, uid_bytes.view_of())
+    push_new_packet(mut sec_wire, PGP_TAG_SIG, self_sig.view_of())
+    push_new_packet(mut sec_wire, PGP_TAG_SECRET_SUBKEY, sec_sub_body.view_of())
+    push_new_packet(mut sec_wire, PGP_TAG_SIG, sub_sig.view_of())
+
+    PgpSecretKey {
+        raw_secret_bytes: std.bytes.Bytes.into_vec(move sec_wire),
+        raw_public_bytes: std.bytes.Bytes.into_vec(move pub_wire),
+        primary_seed: ed_seed,
+        primary_pub: ed_pub,
+        primary_fpr,
+        primary_created: created_unix_s,
+        sub_scalar_le: x_scalar,
+        sub_pub: x_pub,
+        sub_fpr,
+        sub_created: created_unix_s,
+        sub_kdf_hash: PGP_HASH_SHA256,
+        sub_kdf_sym: PGP_SYM_AES128,
+        user_id: uid,
+    }
+}
+
+priv struct ParsedKeyMaterial {
+    algo: u8,
+    created: u32,
+    pub32: [u8; 32],
+    fpr: [u8; 20],
+    kdf_hash: u8,
+    kdf_sym: u8,
+    pub_prefix_len: u64,
+    secret_opt: Option<[u8; 32]>,
+}
+
+priv fn parse_key_packet_body(body: [u8], is_secret: bool) -> ParsedKeyMaterial fails { PgpError } {
+    if body.len() < 8u64 {
+        fail PgpError { msg: "key packet too short" }
+    }
+    if body[0] != 4u8 {
+        fail PgpError { msg: "only OpenPGP v4 keys are supported" }
+    }
+    let created = read_u32_be(body, 1u64)
+    let algo = body[5]
+    if algo != PGP_ALGO_EDDSA && algo != PGP_ALGO_ECDH {
+        fail PgpError { msg: "unsupported OpenPGP key algorithm ${algo}" }
+    }
+    let oid_len = body[6].to_u64()
+    if 7u64 + oid_len > body.len() {
+        fail PgpError { msg: "truncated curve OID in key packet" }
+    }
+    let oid = body[7u64..(7u64 + oid_len)]
+    if algo == PGP_ALGO_EDDSA && !slice_eq(oid, OID_ED25519) {
+        fail PgpError { msg: "unsupported EdDSA curve OID" }
+    }
+    if algo == PGP_ALGO_ECDH && !slice_eq(oid, OID_CV25519) {
+        fail PgpError { msg: "unsupported ECDH curve OID" }
+    }
+    let pos = 7u64 + oid_len
+    let q_mpi = read_mpi(body, mut pos)?
+    if q_mpi.len() != 33u64 || q_mpi[0] != 0x40u8 {
+        fail PgpError { msg: "expected 0x40-prefixed 32-byte Curve25519/Ed25519 point" }
+    }
+    let pub32: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { pub32[i] = q_mpi[1u64 + i] }
+
+    let kdf_hash: u8 = PGP_HASH_SHA256
+    let kdf_sym: u8 = PGP_SYM_AES128
+    if algo == PGP_ALGO_ECDH {
+        if pos >= body.len() { fail PgpError { msg: "truncated ECDH KDF params" } }
+        let kdf_len = body[pos].to_u64()
+        pos += 1u64
+        if kdf_len < 3u64 || pos + kdf_len > body.len() {
+            fail PgpError { msg: "invalid ECDH KDF param length" }
+        }
+        kdf_hash = body[pos + 1u64]
+        kdf_sym = body[pos + 2u64]
+        pos += kdf_len
+    }
+
+    let pub_prefix_len = pos
+    let fpr = v4_fingerprint_from_pub_body(body[0u64..pub_prefix_len])
+    let secret_opt: Option<[u8; 32]> = .None
+    if is_secret {
+        if pos >= body.len() { fail PgpError { msg: "missing S2K usage byte in secret key" } }
+        let s2k = body[pos]
+        pos += 1u64
+        if s2k != 0u8 {
+            fail PgpError { msg: "encrypted secret keys (S2K=${s2k}) are not supported" }
+        }
+        let sec_start = pos
+        let sec_mpi = read_mpi(body, mut pos)?
+        if pos + 2u64 > body.len() { fail PgpError { msg: "missing secret key checksum" } }
+        let want_csum = read_u16_be(body, pos).to_u32()
+        let got_csum: u32 = 0u32
+        for i in sec_start..pos {
+            got_csum = (got_csum + body[i].to_u32()) & 0xffffu32
+        }
+        if got_csum != want_csum {
+            fail PgpError { msg: "secret key MPI checksum mismatch" }
+        }
+        let raw32 = left_pad_32(sec_mpi.view_of())?
+        if algo == PGP_ALGO_ECDH {
+            // RFC 6637 / rPGP stores Cv25519 scalar big-endian in MPI; verify against pub32.
+            let rev = reverse_32(raw32)
+            let pub_from_rev = std.crypto.x25519_public(rev)
+            if slice_eq(pub_from_rev, pub32) {
+                secret_opt = .Some(rev)
+            } else {
+                let pub_from_raw = std.crypto.x25519_public(raw32)
+                if slice_eq(pub_from_raw, pub32) {
+                    secret_opt = .Some(raw32)
+                } else {
+                    fail PgpError { msg: "Curve25519 secret scalar does not match public point" }
+                }
+            }
+        } else {
+            let derived = std.crypto.ed25519_public(raw32)
+            if !slice_eq(derived, pub32) {
+                fail PgpError { msg: "Ed25519 secret seed does not match public key" }
+            }
+            secret_opt = .Some(raw32)
+        }
+    }
+
+    ParsedKeyMaterial {
+        algo,
+        created,
+        pub32,
+        fpr,
+        kdf_hash,
+        kdf_sym,
+        pub_prefix_len,
+        secret_opt,
+    }
+}
+
+/// Parses a binary OpenPGP v4 Transferable Public Key (Ed25519 + optional Curve25519 subkey).
+pub fn pgp_parse_public_key(raw: [u8]) -> PgpPublicKey fails { PgpError } {
+    let pkts = parse_packets(raw)?
+    let has_primary = false
+    let primary_pub: [u8; 32] = [0u8; 32]
+    let primary_fpr: [u8; 20] = [0u8; 20]
+    let primary_created: u32 = 0u32
+    let has_subkey = false
+    let sub_pub: [u8; 32] = [0u8; 32]
+    let sub_fpr: [u8; 20] = [0u8; 20]
+    let sub_created: u32 = 0u32
+    let sub_kdf_hash: u8 = PGP_HASH_SHA256
+    let sub_kdf_sym: u8 = PGP_SYM_AES128
+    let user_id: str = ""
+
+    for pkt in pkts {
+        if (pkt.tag == PGP_TAG_PUBLIC_KEY || pkt.tag == PGP_TAG_SECRET_KEY) && !has_primary {
+            let km = parse_key_packet_body(pkt.body.view_of(), pkt.tag == PGP_TAG_SECRET_KEY)?
+            if km.algo != PGP_ALGO_EDDSA {
+                fail PgpError { msg: "primary key is not Ed25519" }
+            }
+            primary_pub = km.pub32
+            primary_fpr = km.fpr
+            primary_created = km.created
+            has_primary = true
+        } else if (pkt.tag == PGP_TAG_PUBLIC_SUBKEY || pkt.tag == PGP_TAG_SECRET_SUBKEY) && !has_subkey {
+            if (try parse_key_packet_body(pkt.body.view_of(), pkt.tag == PGP_TAG_SECRET_SUBKEY)) is .Ok(km) {
+                if km.algo == PGP_ALGO_ECDH {
+                    sub_pub = km.pub32
+                    sub_fpr = km.fpr
+                    sub_created = km.created
+                    sub_kdf_hash = km.kdf_hash
+                    sub_kdf_sym = km.kdf_sym
+                    has_subkey = true
+                }
+            }
+        } else if pkt.tag == PGP_TAG_USER_ID && user_id.is_empty() {
+            user_id = (try std.text.from_utf8_slice(pkt.body.view_of())).ok() ?? ""
+        }
+    }
+    if !has_primary {
+        fail PgpError { msg: "no primary public key packet found" }
+    }
+    let copy = std.bytes.Bytes.with_capacity(raw.len())
+    copy.push_bytes(raw)
+    PgpPublicKey {
+        raw_bytes: std.bytes.Bytes.into_vec(move copy),
+        primary_pub,
+        primary_fpr,
+        primary_created,
+        sub_pub,
+        sub_fpr,
+        sub_created,
+        sub_kdf_hash,
+        sub_kdf_sym,
+        has_subkey,
+        user_id,
+    }
+}
+
+/// Parses a binary OpenPGP v4 Transferable Secret Key (as stored in `dc.db` `keypairs.private_key`).
+pub fn pgp_parse_secret_key(raw: [u8]) -> PgpSecretKey fails { PgpError } {
+    let pkts = parse_packets(raw)?
+    let has_primary = false
+    let primary_seed: [u8; 32] = [0u8; 32]
+    let primary_pub: [u8; 32] = [0u8; 32]
+    let primary_fpr: [u8; 20] = [0u8; 20]
+    let primary_created: u32 = 0u32
+    let has_subkey = false
+    let sub_scalar_le: [u8; 32] = [0u8; 32]
+    let sub_pub: [u8; 32] = [0u8; 32]
+    let sub_fpr: [u8; 20] = [0u8; 20]
+    let sub_created: u32 = 0u32
+    let sub_kdf_hash: u8 = PGP_HASH_SHA256
+    let sub_kdf_sym: u8 = PGP_SYM_AES128
+    let user_id: str = ""
+    let pub_wire = std.bytes.Bytes.new()
+
+    for pkt in pkts {
+        if pkt.tag == PGP_TAG_SECRET_KEY && !has_primary {
+            let km = parse_key_packet_body(pkt.body.view_of(), true)?
+            let .Some(seed) = km.secret_opt else { fail PgpError { msg: "missing primary secret seed" } }
+            primary_seed = seed
+            primary_pub = km.pub32
+            primary_fpr = km.fpr
+            primary_created = km.created
+            has_primary = true
+            push_new_packet(mut pub_wire, PGP_TAG_PUBLIC_KEY, pkt.body.view_of()[0u64..km.pub_prefix_len])
+        } else if pkt.tag == PGP_TAG_SECRET_SUBKEY && !has_subkey {
+            let km = parse_key_packet_body(pkt.body.view_of(), true)?
+            let .Some(sc) = km.secret_opt else { fail PgpError { msg: "missing subkey secret scalar" } }
+            sub_scalar_le = sc
+            sub_pub = km.pub32
+            sub_fpr = km.fpr
+            sub_created = km.created
+            sub_kdf_hash = km.kdf_hash
+            sub_kdf_sym = km.kdf_sym
+            has_subkey = true
+            push_new_packet(mut pub_wire, PGP_TAG_PUBLIC_SUBKEY, pkt.body.view_of()[0u64..km.pub_prefix_len])
+        } else if pkt.tag == PGP_TAG_USER_ID {
+            if user_id.is_empty() {
+                user_id = (try std.text.from_utf8_slice(pkt.body.view_of())).ok() ?? ""
+            }
+            push_new_packet(mut pub_wire, PGP_TAG_USER_ID, pkt.body.view_of())
+        } else if pkt.tag == PGP_TAG_SIG {
+            push_new_packet(mut pub_wire, PGP_TAG_SIG, pkt.body.view_of())
+        }
+    }
+    if !has_primary || !has_subkey {
+        fail PgpError { msg: "secret key missing Ed25519 primary or Curve25519 subkey" }
+    }
+    let copy = std.bytes.Bytes.with_capacity(raw.len())
+    copy.push_bytes(raw)
+    PgpSecretKey {
+        raw_secret_bytes: std.bytes.Bytes.into_vec(move copy),
+        raw_public_bytes: std.bytes.Bytes.into_vec(move pub_wire),
+        primary_seed,
+        primary_pub,
+        primary_fpr,
+        primary_created,
+        sub_scalar_le,
+        sub_pub,
+        sub_fpr,
+        sub_created,
+        sub_kdf_hash,
+        sub_kdf_sym,
+        user_id,
+    }
+}
+
+/// Extracts the public key view from a `PgpSecretKey`.
+pub fn PgpSecretKey.public_key(sk: PgpSecretKey) -> PgpPublicKey {
+    PgpPublicKey {
+        raw_bytes: sk.raw_public_bytes.clone(),
+        primary_pub: sk.primary_pub,
+        primary_fpr: sk.primary_fpr,
+        primary_created: sk.primary_created,
+        sub_pub: sk.sub_pub,
+        sub_fpr: sk.sub_fpr,
+        sub_created: sk.sub_created,
+        sub_kdf_hash: sk.sub_kdf_hash,
+        sub_kdf_sym: sk.sub_kdf_sym,
+        has_subkey: true,
+        user_id: sk.user_id.clone(),
+    }
+}
+
+// ---- RFC 6637 Curve25519 ECDH KDF & PKESK -----------------------------------
+
+priv fn sym_key_len(sym_algo: u8) -> u64 fails { PgpError } {
+    if sym_algo == PGP_SYM_AES128 { return 16u64 }
+    if sym_algo == PGP_SYM_AES192 { return 24u64 }
+    if sym_algo == PGP_SYM_AES256 { return 32u64 }
+    fail PgpError { msg: "unsupported symmetric cipher algo ${sym_algo}" }
+}
+
+priv fn ecdh_kdf_kek(
+    shared_z: [u8; 32],
+    recip_sub_fpr: [u8; 20],
+    kdf_hash: u8,
+    kdf_sym: u8,
+) -> Vec<u8> fails { PgpError } {
+    let kek_len = sym_key_len(kdf_sym)?
+    let hash_in = std.bytes.Bytes.with_capacity(96u64)
+    hash_in.push_u32_be(1u32)
+    hash_in.push_bytes(shared_z)
+    // RFC 6637 §8 Param
+    hash_in.push_byte(OID_CV25519.len().to_u8())
+    hash_in.push_bytes(OID_CV25519)
+    hash_in.push_byte(PGP_ALGO_ECDH)
+    hash_in.push_byte(3u8)
+    hash_in.push_byte(1u8)
+    hash_in.push_byte(kdf_hash)
+    hash_in.push_byte(kdf_sym)
+    hash_in.push_str("Anonymous Sender    ")
+    hash_in.push_bytes(recip_sub_fpr)
+
+    let out = std.bytes.Bytes.with_capacity(kek_len)
+    if kdf_hash == PGP_HASH_SHA256 {
+        let d = std.crypto.sha256(hash_in.view_of())
+        out.push_bytes(d[0u64..kek_len])
+    } else if kdf_hash == PGP_HASH_SHA512 {
+        let d = std.crypto.sha512(hash_in.view_of())
+        out.push_bytes(d[0u64..kek_len])
+    } else {
+        fail PgpError { msg: "unsupported ECDH KDF hash algo ${kdf_hash}" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_pkesk_v3(
+    recip: PgpPublicKey,
+    session_sym: u8,
+    session_key: [u8],
+) -> Vec<u8> needs { std.sys.Random } fails { PgpError } {
+    if !recip.has_subkey {
+        fail PgpError { msg: "recipient key has no Curve25519 encryption subkey" }
+    }
+    let eph_priv = match (try std.sys.Random.bytes(32u64)) {
+        .Ok(v) if v.len() == 32u64 => {
+            let a: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 { a[i] = v[i] }
+            a[0] = a[0] & 248u8
+            a[31] = (a[31] & 127u8) | 64u8
+            a
+        }
+        _ => fail PgpError { msg: "CSPRNG failed for ephemeral X25519 key" },
+    }
+    let eph_pub = std.crypto.x25519_public(eph_priv)
+    let shared_z = match (try std.crypto.x25519_shared(eph_priv, recip.sub_pub)) {
+        .Ok(z) => z,
+        .Err(_) => fail PgpError { msg: "X25519 shared secret failed (low-order peer key)" },
+    }
+    let kek = ecdh_kdf_kek(shared_z, recip.sub_fpr, recip.sub_kdf_hash, recip.sub_kdf_sym)?
+
+    // m = sym_algo || session_key || checksum16 || PKCS5 padding
+    let raw_len = 1u64 + session_key.len() + 2u64
+    let pad_len = 8u64 - (raw_len % 8u64)
+    let m = std.bytes.Bytes.with_capacity(raw_len + pad_len)
+    m.push_byte(session_sym)
+    m.push_bytes(session_key)
+    let csum: u32 = 0u32
+    for i in 0u64..session_key.len() {
+        csum = (csum + session_key[i].to_u32()) & 0xffffu32
+    }
+    m.push_u16_be(csum.to_u16())
+    for _ in 0u64..pad_len {
+        m.push_byte(pad_len.to_u8())
+    }
+    let wrapped = match (try aes_key_wrap(kek.view_of(), m.view_of())) {
+        .Ok(w) => w,
+        .Err(e) => fail PgpError { msg: "AES key wrap failed: ${std.text.show(e)}" },
+    }
+
+    let pkesk = std.bytes.Bytes.with_capacity(64u64 + wrapped.len())
+    pkesk.push_byte(3u8) // PKESK v3
+    pkesk.push_bytes(pgp_key_id(recip.sub_fpr))
+    pkesk.push_byte(PGP_ALGO_ECDH)
+    let eph_point: [u8; 33] = [0u8; 33]
+    eph_point[0] = 0x40u8
+    for i in 0u64..32u64 { eph_point[1u64 + i] = eph_pub[i] }
+    push_mpi(mut pkesk, eph_point)
+    pkesk.push_byte(wrapped.len().to_u8())
+    pkesk.push_bytes(wrapped.view_of())
+    std.bytes.Bytes.into_vec(move pkesk)
+}
+
+priv struct DecryptedSessionKey {
+    sym_algo: u8,
+    key: Vec<u8>,
+}
+
+priv fn try_decrypt_pkesk(sk: PgpSecretKey, body: [u8]) -> Option<DecryptedSessionKey> {
+    if body.len() < 12u64 { return .None }
+    let ver = body[0]
+    if ver != 3u8 { return .None }
+    let target_id = body[1u64..9u64]
+    let our_sub_id = pgp_key_id(sk.sub_fpr)
+    let is_wildcard = true
+    for i in 0u64..8u64 {
+        if target_id[i] != 0u8 { is_wildcard = false }
+    }
+    if !is_wildcard && !slice_eq(target_id, our_sub_id) {
+        return .None
+    }
+    let algo = body[9]
+    if algo != PGP_ALGO_ECDH { return .None }
+    let pos: u64 = 10u64
+    let .Ok(eph_mpi) = (try read_mpi(body, mut pos)) else { return .None }
+    if eph_mpi.len() != 33u64 || eph_mpi[0] != 0x40u8 { return .None }
+    let eph_pub: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { eph_pub[i] = eph_mpi[1u64 + i] }
+    if pos >= body.len() { return .None }
+    let wrapped_len = body[pos].to_u64()
+    pos += 1u64
+    if pos + wrapped_len > body.len() { return .None }
+    let wrapped = body[pos..(pos + wrapped_len)]
+
+    let .Ok(shared_z) = (try std.crypto.x25519_shared(sk.sub_scalar_le, eph_pub)) else { return .None }
+    let .Ok(kek) = (try ecdh_kdf_kek(shared_z, sk.sub_fpr, sk.sub_kdf_hash, sk.sub_kdf_sym)) else { return .None }
+    let .Ok(m) = (try aes_key_unwrap(kek.view_of(), wrapped)) else { return .None }
+    if m.len() < 8u64 { return .None }
+    let pad = m[m.len() - 1u64].to_u64()
+    if pad == 0u64 || pad > 8u64 || pad >= m.len() { return .None }
+    for i in (m.len() - pad)..m.len() {
+        if m[i].to_u64() != pad { return .None }
+    }
+    let unpadded_len = m.len() - pad
+    if unpadded_len < 4u64 { return .None }
+    let sym_algo = m[0]
+    let .Ok(klen) = (try sym_key_len(sym_algo)) else { return .None }
+    if unpadded_len != 1u64 + klen + 2u64 { return .None }
+    let csum_got = read_u16_be(m.view_of(), 1u64 + klen).to_u32()
+    let csum_want: u32 = 0u32
+    for i in 0u64..klen {
+        csum_want = (csum_want + m[1u64 + i].to_u32()) & 0xffffu32
+    }
+    if csum_got != csum_want { return .None }
+    let key_b = std.bytes.Bytes.with_capacity(klen)
+    key_b.push_bytes(m.view_of()[1u64..(1u64 + klen)])
+    .Some(DecryptedSessionKey { sym_algo, key: std.bytes.Bytes.into_vec(move key_b) })
+}
+
+// ---- Encrypt + Sign & Decrypt + Verify --------------------------------------
+
+/// Encrypts and signs `plaintext` for `recipients` (plus self if `encrypt_to_self` is true),
+/// returning binary OpenPGP packets (PKESK(s) + SEIPD v1 containing One-Pass-Sig + Literal + Sig).
+pub fn pgp_encrypt_and_sign(
+    signer: PgpSecretKey,
+    recipients: [PgpPublicKey],
+    plaintext: [u8],
+    created_unix_s: u32,
+    encrypt_to_self: bool = true,
+) -> Vec<u8> needs { std.sys.Random } fails { PgpError } {
+    // Inner signed payload: One-Pass Signature + Literal Data + Signature
+    let ops = std.bytes.Bytes.with_capacity(13u64)
+    ops.push_byte(3u8) // v3
+    ops.push_byte(0u8) // binary document
+    ops.push_byte(PGP_HASH_SHA256)
+    ops.push_byte(PGP_ALGO_EDDSA)
+    ops.push_bytes(pgp_key_id(signer.primary_fpr))
+    ops.push_byte(1u8) // nested = 1 (last one-pass sig)
+
+    let lit = std.bytes.Bytes.with_capacity(6u64 + plaintext.len())
+    lit.push_byte(0x62u8) // 'b' binary
+    lit.push_byte(0u8) // empty filename
+    lit.push_u32_be(created_unix_s)
+    lit.push_bytes(plaintext)
+
+    let created_be: [u8; 4] = [
+        ((created_unix_s >> 24u32) & 0xffu32).to_u8(),
+        ((created_unix_s >> 16u32) & 0xffu32).to_u8(),
+        ((created_unix_s >> 8u32) & 0xffu32).to_u8(),
+        (created_unix_s & 0xffu32).to_u8(),
+    ]
+    let issuer_fpr_val: [u8; 21] = [0u8; 21]
+    issuer_fpr_val[0] = 4u8
+    for i in 0u64..20u64 { issuer_fpr_val[1u64 + i] = signer.primary_fpr[i] }
+
+    let hashed_subs = std.bytes.Bytes.new()
+    push_subpacket(mut hashed_subs, 33u8, issuer_fpr_val)
+    push_subpacket(mut hashed_subs, 2u8, created_be)
+    let unhashed_subs = std.bytes.Bytes.new()
+    push_subpacket(mut unhashed_subs, 16u8, pgp_key_id(signer.primary_fpr))
+
+    let sig_body = build_v4_ed25519_sig(0x00u8, plaintext, hashed_subs.view_of(), unhashed_subs.view_of(), signer.primary_seed)
+
+    let inner = std.bytes.Bytes.with_capacity(plaintext.len() + 256u64)
+    push_new_packet(mut inner, PGP_TAG_ONE_PASS_SIG, ops.view_of())
+    push_new_packet(mut inner, PGP_TAG_LITERAL, lit.view_of())
+    push_new_packet(mut inner, PGP_TAG_SIG, sig_body.view_of())
+
+    // Compress inner packets with ZLIB (OpenPGP Tag 8 algo 2) for compact chatmail messages.
+    let comp_body = std.bytes.Bytes.new()
+    comp_body.push_byte(PGP_COMP_ZLIB)
+    let zbytes = std.compress.deflate.deflate_zlib(inner.view_of())
+    comp_body.push_bytes(zbytes.view_of())
+
+    let comp_pkt = std.bytes.Bytes.with_capacity(comp_body.len() + 8u64)
+    push_new_packet(mut comp_pkt, PGP_TAG_COMPRESSED, comp_body.view_of())
+
+    // Random 16-byte AES-128 session key + 16-byte SEIPD prefix
+    let session_key = match (try std.sys.Random.bytes(16u64)) {
+        .Ok(v) if v.len() == 16u64 => v,
+        _ => fail PgpError { msg: "CSPRNG failed for session key" },
+    }
+    let prefix = match (try std.sys.Random.bytes(16u64)) {
+        .Ok(v) if v.len() == 16u64 => v,
+        _ => fail PgpError { msg: "CSPRNG failed for SEIPD prefix" },
+    }
+
+    // SEIPD v1 plaintext = prefix[0..16] || prefix[14..16] || comp_pkt || 0xD3 0x14 || SHA1(...)
+    let seipd_plain = std.bytes.Bytes.with_capacity(18u64 + comp_pkt.len() + 22u64)
+    seipd_plain.push_bytes(prefix.view_of())
+    seipd_plain.push_byte(prefix[14])
+    seipd_plain.push_byte(prefix[15])
+    seipd_plain.push_bytes(comp_pkt.view_of())
+    seipd_plain.push_byte(0xd3u8)
+    seipd_plain.push_byte(0x14u8)
+    let mdc = std.crypto.sha1(seipd_plain.view_of())
+    seipd_plain.push_bytes(mdc)
+
+    let seipd_ct = match (try aes_cfb_encrypt_zero_iv(session_key.view_of(), seipd_plain.view_of())) {
+        .Ok(c) => c,
+        .Err(e) => fail PgpError { msg: "SEIPD CFB encrypt failed: ${std.text.show(e)}" },
+    }
+    let seipd_body = std.bytes.Bytes.with_capacity(1u64 + seipd_ct.len())
+    seipd_body.push_byte(1u8) // SEIPD version 1
+    seipd_body.push_bytes(seipd_ct.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(seipd_body.len() + 256u64)
+    for i in 0u64..recipients.len() {
+        let pkesk = build_pkesk_v3(recipients[i], PGP_SYM_AES128, session_key.view_of())?
+        push_new_packet(mut out, PGP_TAG_PKESK, pkesk.view_of())
+    }
+    if encrypt_to_self {
+        let self_pub = signer.public_key()
+        let pkesk = build_pkesk_v3(self_pub, PGP_SYM_AES128, session_key.view_of())?
+        push_new_packet(mut out, PGP_TAG_PKESK, pkesk.view_of())
+    }
+    push_new_packet(mut out, PGP_TAG_SEIPD, seipd_body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decrypt_seipd_v1(session_key: [u8], ct: [u8]) -> Vec<u8> fails { PgpError } {
+    if ct.len() < 40u64 {
+        fail PgpError { msg: "SEIPD v1 ciphertext too short" }
+    }
+    let dec = match (try aes_cfb_decrypt_zero_iv(session_key, ct)) {
+        .Ok(d) => d,
+        .Err(e) => fail PgpError { msg: "SEIPD v1 decrypt failed: ${std.text.show(e)}" },
+    }
+    if dec[16] != dec[14] || dec[17] != dec[15] {
+        fail PgpError { msg: "SEIPD v1 quick-check bytes mismatch" }
+    }
+    let n = dec.len()
+    if dec[n - 22u64] != 0xd3u8 || dec[n - 21u64] != 0x14u8 {
+        fail PgpError { msg: "SEIPD v1 missing MDC packet header" }
+    }
+    let got_mdc = dec.view_of()[(n - 20u64)..n]
+    let want_mdc = std.crypto.sha1(dec.view_of()[0u64..(n - 20u64)])
+    if !std.crypto.ct_eq(got_mdc, want_mdc) {
+        fail PgpError { msg: "SEIPD v1 MDC SHA-1 integrity check failed" }
+    }
+    let inner = std.bytes.Bytes.with_capacity(n - 40u64)
+    inner.push_bytes(dec.view_of()[18u64..(n - 22u64)])
+    std.bytes.Bytes.into_vec(move inner)
+}
+
+priv fn decrypt_seipd_v2(session_key: [u8], body: [u8]) -> Vec<u8> fails { PgpError } {
+    // RFC 9580 SEIPD v2: [ver=2, cipher, aead, chunk_byte, salt[32], chunks..., final_tag[16]]
+    if body.len() < 36u64 + 16u64 {
+        fail PgpError { msg: "SEIPD v2 body too short" }
+    }
+    let cipher_algo = body[1]
+    let aead_algo = body[2]
+    let chunk_byte = body[3]
+    if aead_algo != 3u8 {
+        fail PgpError { msg: "SEIPD v2 unsupported AEAD algo ${aead_algo} (only AES-GCM=3 supported)" }
+    }
+    let key_len = sym_key_len(cipher_algo)?
+    if key_len != 16u64 && key_len != 32u64 {
+        fail PgpError { msg: "SEIPD v2 AES-GCM requires AES-128 or AES-256" }
+    }
+    let salt = body[4u64..36u64]
+    let info: [u8; 5] = [0xd2u8, 2u8, cipher_algo, aead_algo, chunk_byte]
+    let prk = std.crypto.hkdf_sha256_extract(salt, session_key)
+    let okm = match (try std.crypto.hkdf_sha256_expand(prk, info, key_len + 12u64)) {
+        .Ok(v) => v,
+        .Err(_) => fail PgpError { msg: "SEIPD v2 HKDF expand failed" },
+    }
+    let aead_key = okm.view_of()[0u64..key_len]
+    let base_nonce = okm.view_of()[key_len..(key_len + 12u64)]
+
+    let chunk_size = 1u64 << (chunk_byte.to_u64() + 6u64)
+    let ct_all = body[36u64..body.len()]
+    if ct_all.len() < 16u64 {
+        fail PgpError { msg: "SEIPD v2 missing final authentication tag" }
+    }
+    let chunks_end = ct_all.len() - 16u64
+    let final_tag = ct_all[chunks_end..ct_all.len()]
+
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let chunk_idx: u64 = 0u64
+    let total_plain: u64 = 0u64
+    let chunk_buf = std.bytes.Bytes.new()
+    while pos < chunks_end {
+        let rem = chunks_end - pos
+        let take = if rem < chunk_size + 16u64 { rem } else { chunk_size + 16u64 }
+        if take < 16u64 {
+            fail PgpError { msg: "SEIPD v2 truncated AEAD chunk" }
+        }
+        let nonce: [u8; 12] = [0u8; 12]
+        for i in 0u64..12u64 { nonce[i] = base_nonce[i] }
+        for i in 0u64..8u64 {
+            let shift = (7u64 - i) * 8u64
+            nonce[4u64 + i] = nonce[4u64 + i] ^ ((chunk_idx >> shift) & 0xffu64).to_u8()
+        }
+        let sealed_chunk = ct_all[pos..(pos + take)]
+        chunk_buf.clear()
+        if (try std.crypto.aes_gcm_open(aead_key, nonce, info, sealed_chunk, mut chunk_buf)) is .Err(_) {
+            fail PgpError { msg: "SEIPD v2 chunk authentication failed" }
+        }
+        out.push_bytes(chunk_buf.view_of())
+        total_plain += chunk_buf.len()
+        pos += take
+        chunk_idx += 1u64
+    }
+
+    // Verify final tag over AAD = info || total_plain_be64
+    let final_aad: [u8; 13] = [0u8; 13]
+    for i in 0u64..5u64 { final_aad[i] = info[i] }
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        final_aad[5u64 + i] = ((total_plain >> shift) & 0xffu64).to_u8()
+    }
+    let final_nonce: [u8; 12] = [0u8; 12]
+    for i in 0u64..12u64 { final_nonce[i] = base_nonce[i] }
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        final_nonce[4u64 + i] = final_nonce[4u64 + i] ^ ((chunk_idx >> shift) & 0xffu64).to_u8()
+    }
+    chunk_buf.clear()
+    if (try std.crypto.aes_gcm_open(aead_key, final_nonce, final_aad, final_tag, mut chunk_buf)) is .Err(_) {
+        fail PgpError { msg: "SEIPD v2 final authentication tag failed" }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn canonicalize_text_crlf(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 32u64)
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        if data[i] == '\r' && i + 1u64 < n && data[i + 1u64] == '\n' {
+            out.push_byte('\r')
+            out.push_byte('\n')
+            i += 2u64
+        } else if data[i] == '\n' {
+            out.push_byte('\r')
+            out.push_byte('\n')
+            i += 1u64
+        } else {
+            out.push_byte(data[i])
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn extract_sig_issuer(subpackets: [u8]) -> Option<[u8; 8]> {
+    let pos: u64 = 0u64
+    let n = subpackets.len()
+    while pos < n {
+        let l0 = subpackets[pos].to_u64()
+        pos += 1u64
+        let slen: u64 = if l0 < 192u64 {
+            l0
+        } else if l0 < 255u64 {
+            if pos >= n { return .None }
+            let l1 = subpackets[pos].to_u64()
+            pos += 1u64
+            ((l0 - 192u64) << 8u64) + l1 + 192u64
+        } else {
+            if pos + 4u64 > n { return .None }
+            let v = read_u32_be(subpackets, pos).to_u64()
+            pos += 4u64
+            v
+        }
+        if slen == 0u64 || pos + slen > n { return .None }
+        let stype = subpackets[pos] & 0x7fu8
+        let payload = subpackets[(pos + 1u64)..(pos + slen)]
+        if stype == 16u8 && payload.len() == 8u64 {
+            let id: [u8; 8] = [0u8; 8]
+            for i in 0u64..8u64 { id[i] = payload[i] }
+            return .Some(id)
+        }
+        if stype == 33u8 && payload.len() == 21u64 && payload[0] == 4u8 {
+            let id: [u8; 8] = [0u8; 8]
+            for i in 0u64..8u64 { id[i] = payload[13u64 + i] }
+            return .Some(id)
+        }
+        pos += slen
+    }
+    .None
+}
+
+priv fn verify_v4_data_sig(sig_body: [u8], literal: [u8], sender_pub: PgpPublicKey) -> (bool, Option<[u8; 8]>) {
+    if sig_body.len() < 12u64 || sig_body[0] != 4u8 {
+        return (false, .None)
+    }
+    let sig_type = sig_body[1]
+    let pk_algo = sig_body[2]
+    let hash_algo = sig_body[3]
+    let hashed_len = read_u16_be(sig_body, 4u64).to_u64()
+    let hdr_end = 6u64 + hashed_len
+    if hdr_end + 2u64 > sig_body.len() { return (false, .None) }
+    let unhashed_len = read_u16_be(sig_body, hdr_end).to_u64()
+    let unhashed_start = hdr_end + 2u64
+    let unhashed_end = unhashed_start + unhashed_len
+    if unhashed_end + 2u64 > sig_body.len() { return (false, .None) }
+
+    let issuer: Option<[u8; 8]> = match extract_sig_issuer(sig_body[6u64..hdr_end]) {
+        .Some(id) => .Some(id),
+        .None => extract_sig_issuer(sig_body[unhashed_start..unhashed_end]),
+    }
+
+    if pk_algo != PGP_ALGO_EDDSA { return (false, issuer) }
+    if sig_type != 0x00u8 && sig_type != 0x01u8 { return (false, issuer) }
+
+    let data_to_hash = if sig_type == 0x01u8 {
+        canonicalize_text_crlf(literal)
+    } else {
+        let copy = std.bytes.Bytes.with_capacity(literal.len())
+        copy.push_bytes(literal)
+        std.bytes.Bytes.into_vec(move copy)
+    }
+    let hash_in = std.bytes.Bytes.with_capacity(data_to_hash.len() + hdr_end + 6u64)
+    hash_in.push_bytes(data_to_hash.view_of())
+    hash_in.push_bytes(sig_body[0u64..hdr_end])
+    hash_in.push_byte(4u8)
+    hash_in.push_byte(0xffu8)
+    hash_in.push_u32_be(hdr_end.to_u32())
+
+    let pos = unhashed_end + 2u64
+    let .Ok(r_mpi) = (try read_mpi(sig_body, mut pos)) else { return (false, issuer) }
+    let .Ok(s_mpi) = (try read_mpi(sig_body, mut pos)) else { return (false, issuer) }
+    let .Ok(r32) = (try left_pad_32(r_mpi.view_of())) else { return (false, issuer) }
+    let .Ok(s32) = (try left_pad_32(s_mpi.view_of())) else { return (false, issuer) }
+    let sig64: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 {
+        sig64[i] = r32[i]
+        sig64[32u64 + i] = s32[i]
+    }
+
+    let ok = if hash_algo == PGP_HASH_SHA256 {
+        let d = std.crypto.sha256(hash_in.view_of())
+        std.crypto.ed25519_verify_bytes(sender_pub.primary_pub, d, sig64) == std.crypto.SignatureCheck.Valid
+    } else if hash_algo == PGP_HASH_SHA512 {
+        let d = std.crypto.sha512(hash_in.view_of())
+        std.crypto.ed25519_verify_bytes(sender_pub.primary_pub, d, sig64) == std.crypto.SignatureCheck.Valid
+    } else {
+        false
+    }
+    (ok, issuer)
+}
+
+priv fn extract_inner_literal(
+    raw_inner: [u8],
+    sender_opt: Option<PgpPublicKey>,
+    depth: u64,
+) -> (Vec<u8>, bool, bool, Option<[u8; 8]>) fails { PgpError } {
+    if depth > 4u64 {
+        fail PgpError { msg: "OpenPGP nested packet depth exceeded" }
+    }
+    let pkts = parse_packets(raw_inner)?
+    let lit_opt: Option<Vec<u8>> = .None
+    let sig_bodies: Vec<Vec<u8>> = []
+
+    for pkt in pkts {
+        if pkt.tag == PGP_TAG_COMPRESSED {
+            if pkt.body.is_empty() { fail PgpError { msg: "empty compressed packet" } }
+            let algo = pkt.body[0]
+            let cdata = pkt.body.view_of()[1u64..pkt.body.len()]
+            let decompressed = if algo == PGP_COMP_NONE {
+                let copy = std.bytes.Bytes.with_capacity(cdata.len())
+                copy.push_bytes(cdata)
+                std.bytes.Bytes.into_vec(move copy)
+            } else if algo == PGP_COMP_ZIP {
+                match (try std.compress.deflate.inflate_raw(cdata, 16u64 * 1024u64 * 1024u64)) {
+                    .Ok(v) => v,
+                    .Err(_) => fail PgpError { msg: "OpenPGP ZIP inflate failed" },
+                }
+            } else if algo == PGP_COMP_ZLIB {
+                match (try std.compress.deflate.inflate_zlib(cdata, std.compress.deflate.Options.default())) {
+                    .Ok(v) => v,
+                    .Err(_) => fail PgpError { msg: "OpenPGP ZLIB inflate failed" },
+                }
+            } else {
+                fail PgpError { msg: "unsupported OpenPGP compression algo ${algo}" }
+            }
+            return extract_inner_literal(decompressed.view_of(), sender_opt, depth + 1u64)?
+        } else if pkt.tag == PGP_TAG_LITERAL {
+            if pkt.body.len() < 6u64 { fail PgpError { msg: "literal packet too short" } }
+            let fn_len = pkt.body[1].to_u64()
+            let data_off = 2u64 + fn_len + 4u64
+            if data_off > pkt.body.len() { fail PgpError { msg: "literal packet filename overflows" } }
+            let b = std.bytes.Bytes.with_capacity(pkt.body.len() - data_off)
+            b.push_bytes(pkt.body.view_of()[data_off..pkt.body.len()])
+            lit_opt = .Some(std.bytes.Bytes.into_vec(move b))
+        } else if pkt.tag == PGP_TAG_SIG {
+            sig_bodies.push(pkt.body.clone())
+        }
+    }
+
+    let .Some(lit) = lit_opt else {
+        fail PgpError { msg: "no literal data packet inside OpenPGP message" }
+    }
+    let signed = !sig_bodies.is_empty()
+    let verified = false
+    let signer_id: Option<[u8; 8]> = .None
+    if signed {
+        for sb in sig_bodies {
+            if sender_opt is .Some(spub) {
+                let (ok, iss) = verify_v4_data_sig(sb.view_of(), lit.view_of(), spub)
+                if iss.is_some() { signer_id = iss }
+                if ok {
+                    verified = true
+                    break
+                }
+            } else if sb.len() >= 12u64 && sb[0] == 4u8 {
+                let hlen = read_u16_be(sb.view_of(), 4u64).to_u64()
+                if 6u64 + hlen <= sb.len() {
+                    if extract_sig_issuer(sb.view_of()[6u64..(6u64 + hlen)]) is .Some(id) {
+                        signer_id = .Some(id)
+                    }
+                }
+            }
+        }
+    }
+    (lit, signed, verified, signer_id)
+}
+
+/// Decrypts a binary OpenPGP message using `sk` and optionally verifies its signature against `sender_opt`.
+pub fn pgp_decrypt_and_verify(
+    sk: PgpSecretKey,
+    raw_msg: [u8],
+    sender_opt: Option<PgpPublicKey> = .None,
+) -> PgpDecrypted fails { PgpError } {
+    let pkts = parse_packets(raw_msg)?
+    let session_opt: Option<DecryptedSessionKey> = .None
+    let seipd_opt: Option<Vec<u8>> = .None
+
+    for pkt in pkts {
+        if pkt.tag == PGP_TAG_PKESK && session_opt.is_none() {
+            session_opt = try_decrypt_pkesk(sk, pkt.body.view_of())
+        } else if pkt.tag == PGP_TAG_SEIPD {
+            seipd_opt = .Some(pkt.body.clone())
+        }
+    }
+
+    let .Some(seipd) = seipd_opt else {
+        fail PgpError { msg: "OpenPGP message missing SEIPD packet" }
+    }
+    let .Some(sess) = session_opt else {
+        fail PgpError { msg: "no matching Curve25519 PKESK for our secret key" }
+    }
+    if seipd.is_empty() {
+        fail PgpError { msg: "empty SEIPD packet" }
+    }
+    let ver = seipd[0]
+    let inner = if ver == 1u8 {
+        decrypt_seipd_v1(sess.key.view_of(), seipd.view_of()[1u64..seipd.len()])?
+    } else if ver == 2u8 {
+        decrypt_seipd_v2(sess.key.view_of(), seipd.view_of())?
+    } else {
+        fail PgpError { msg: "unsupported SEIPD version ${ver}" }
+    }
+    let (plaintext, signed, verified, signer_key_id) = extract_inner_literal(inner.view_of(), sender_opt, 0u64)?
+    PgpDecrypted {
+        plaintext,
+        encrypted: true,
+        signed,
+        verified,
+        signer_key_id,
+    }
+}

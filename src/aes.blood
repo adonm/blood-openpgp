@@ -1,0 +1,361 @@
+/// Pure-Blood FIPS 197 AES-128/256 block cipher, OpenPGP CFB-128 (RFC 4880 §13.9),
+/// and RFC 3394 AES Key Wrap / Unwrap for OpenPGP Curve25519 ECDH (RFC 6637).
+namespace openpgp
+
+/// Error from AES block or key-wrap operations.
+@derive(Copy, std.Eq, std.Show)
+pub enum AesError {
+    InvalidKeyLength,
+    InvalidInputLength,
+    IntegrityCheckFailed,
+}
+
+priv const AES_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+]
+
+priv const AES_INV_SBOX: [u8; 256] = [
+    0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
+    0x7c, 0xe3, 0x39, 0x82, 0x9b, 0x2f, 0xff, 0x87, 0x34, 0x8e, 0x43, 0x44, 0xc4, 0xde, 0xe9, 0xcb,
+    0x54, 0x7b, 0x94, 0x32, 0xa6, 0xc2, 0x23, 0x3d, 0xee, 0x4c, 0x95, 0x0b, 0x42, 0xfa, 0xc3, 0x4e,
+    0x08, 0x2e, 0xa1, 0x66, 0x28, 0xd9, 0x24, 0xb2, 0x76, 0x5b, 0xa2, 0x49, 0x6d, 0x8b, 0xd1, 0x25,
+    0x72, 0xf8, 0xf6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xd4, 0xa4, 0x5c, 0xcc, 0x5d, 0x65, 0xb6, 0x92,
+    0x6c, 0x70, 0x48, 0x50, 0xfd, 0xed, 0xb9, 0xda, 0x5e, 0x15, 0x46, 0x57, 0xa7, 0x8d, 0x9d, 0x84,
+    0x90, 0xd8, 0xab, 0x00, 0x8c, 0xbc, 0xd3, 0x0a, 0xf7, 0xe4, 0x58, 0x05, 0xb8, 0xb3, 0x45, 0x06,
+    0xd0, 0x2c, 0x1e, 0x8f, 0xca, 0x3f, 0x0f, 0x02, 0xc1, 0xaf, 0xbd, 0x03, 0x01, 0x13, 0x8a, 0x6b,
+    0x3a, 0x91, 0x11, 0x41, 0x4f, 0x67, 0xdc, 0xea, 0x97, 0xf2, 0xcf, 0xce, 0xf0, 0xb4, 0xe6, 0x73,
+    0x96, 0xac, 0x74, 0x22, 0xe7, 0xad, 0x35, 0x85, 0xe2, 0xf9, 0x37, 0xe8, 0x1c, 0x75, 0xdf, 0x6e,
+    0x47, 0xf1, 0x1a, 0x71, 0x1d, 0x29, 0xc5, 0x89, 0x6f, 0xb7, 0x62, 0x0e, 0xaa, 0x18, 0xbe, 0x1b,
+    0xfc, 0x56, 0x3e, 0x4b, 0xc6, 0xd2, 0x79, 0x20, 0x9a, 0xdb, 0xc0, 0xfe, 0x78, 0xcd, 0x5a, 0xf4,
+    0x1f, 0xdd, 0xa8, 0x33, 0x88, 0x07, 0xc7, 0x31, 0xb1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xec, 0x5f,
+    0x60, 0x51, 0x7f, 0xa9, 0x19, 0xb5, 0x4a, 0x0d, 0x2d, 0xe5, 0x7a, 0x9f, 0x93, 0xc9, 0x9c, 0xef,
+    0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
+]
+
+priv const AES_RCON: [u8; 11] = [
+    0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36,
+]
+
+/// Expanded AES-128, AES-192, or AES-256 round key schedule.
+pub struct AesKey {
+    priv rk: [u8; 240],
+    priv rounds: u64,
+}
+
+@inline
+priv fn gf_xtime(a: u8) -> u8 {
+    let hi = (a >> 7u8) & 1u8
+    ((a << 1u8) ^ (if hi != 0u8 { 0x1bu8 } else { 0u8 }))
+}
+
+@inline
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let p: u8 = 0u8
+    let aa = a
+    let bb = b
+    for _ in 0u64..8u64 {
+        if (bb & 1u8) != 0u8 {
+            p = p ^ aa
+        }
+        aa = gf_xtime(aa)
+        bb = bb >> 1u8
+    }
+    p
+}
+
+/// Expands a 16-byte (AES-128), 24-byte (AES-192), or 32-byte (AES-256) key.
+pub fn AesKey.new(key: [u8]) -> AesKey fails { AesError } {
+    let klen = key.len()
+    let nk: u64 = if klen == 16u64 {
+        4u64
+    } else if klen == 24u64 {
+        6u64
+    } else if klen == 32u64 {
+        8u64
+    } else {
+        fail .InvalidKeyLength
+    }
+    let nr = nk + 6u64
+    let rk: [u8; 240] = [0u8; 240]
+    for i in 0u64..klen {
+        rk[i] = key[i]
+    }
+    let total_words = 4u64 * (nr + 1u64)
+    let w = nk
+    while w < total_words {
+        let prev = (w - 1u64) * 4u64
+        let t0 = rk[prev]
+        let t1 = rk[prev + 1u64]
+        let t2 = rk[prev + 2u64]
+        let t3 = rk[prev + 3u64]
+        if w % nk == 0u64 {
+            let r0 = AES_SBOX[t1.to_u64()] ^ AES_RCON[w / nk]
+            let r1 = AES_SBOX[t2.to_u64()]
+            let r2 = AES_SBOX[t3.to_u64()]
+            let r3 = AES_SBOX[t0.to_u64()]
+            t0 = r0
+            t1 = r1
+            t2 = r2
+            t3 = r3
+        } else if nk == 8u64 && (w % nk == 4u64) {
+            t0 = AES_SBOX[t0.to_u64()]
+            t1 = AES_SBOX[t1.to_u64()]
+            t2 = AES_SBOX[t2.to_u64()]
+            t3 = AES_SBOX[t3.to_u64()]
+        }
+        let base = (w - nk) * 4u64
+        let dst = w * 4u64
+        rk[dst] = rk[base] ^ t0
+        rk[dst + 1u64] = rk[base + 1u64] ^ t1
+        rk[dst + 2u64] = rk[base + 2u64] ^ t2
+        rk[dst + 3u64] = rk[base + 3u64] ^ t3
+        w += 1u64
+    }
+    AesKey { rk, rounds: nr }
+}
+
+/// Encrypts a single 16-byte block with AES.
+pub fn AesKey.encrypt_block(k: AesKey, block: [u8; 16]) -> [u8; 16] {
+    let s: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        s[i] = block[i] ^ k.rk[i]
+    }
+    for round in 1u64..k.rounds {
+        // SubBytes + ShiftRows
+        let t: [u8; 16] = [
+            AES_SBOX[s[0].to_u64()], AES_SBOX[s[5].to_u64()], AES_SBOX[s[10].to_u64()], AES_SBOX[s[15].to_u64()],
+            AES_SBOX[s[4].to_u64()], AES_SBOX[s[9].to_u64()], AES_SBOX[s[14].to_u64()], AES_SBOX[s[3].to_u64()],
+            AES_SBOX[s[8].to_u64()], AES_SBOX[s[13].to_u64()], AES_SBOX[s[2].to_u64()], AES_SBOX[s[7].to_u64()],
+            AES_SBOX[s[12].to_u64()], AES_SBOX[s[1].to_u64()], AES_SBOX[s[6].to_u64()], AES_SBOX[s[11].to_u64()],
+        ]
+        // MixColumns + AddRoundKey
+        let rko = round * 16u64
+        for col in 0u64..4u64 {
+            let c = col * 4u64
+            let a0 = t[c]
+            let a1 = t[c + 1u64]
+            let a2 = t[c + 2u64]
+            let a3 = t[c + 3u64]
+            let xr = a0 ^ a1 ^ a2 ^ a3
+            s[c] = a0 ^ xr ^ gf_xtime(a0 ^ a1) ^ k.rk[rko + c]
+            s[c + 1u64] = a1 ^ xr ^ gf_xtime(a1 ^ a2) ^ k.rk[rko + c + 1u64]
+            s[c + 2u64] = a2 ^ xr ^ gf_xtime(a2 ^ a3) ^ k.rk[rko + c + 2u64]
+            s[c + 3u64] = a3 ^ xr ^ gf_xtime(a3 ^ a0) ^ k.rk[rko + c + 3u64]
+        }
+    }
+    let last = k.rounds * 16u64
+    [
+        AES_SBOX[s[0].to_u64()] ^ k.rk[last],
+        AES_SBOX[s[5].to_u64()] ^ k.rk[last + 1u64],
+        AES_SBOX[s[10].to_u64()] ^ k.rk[last + 2u64],
+        AES_SBOX[s[15].to_u64()] ^ k.rk[last + 3u64],
+        AES_SBOX[s[4].to_u64()] ^ k.rk[last + 4u64],
+        AES_SBOX[s[9].to_u64()] ^ k.rk[last + 5u64],
+        AES_SBOX[s[14].to_u64()] ^ k.rk[last + 6u64],
+        AES_SBOX[s[3].to_u64()] ^ k.rk[last + 7u64],
+        AES_SBOX[s[8].to_u64()] ^ k.rk[last + 8u64],
+        AES_SBOX[s[13].to_u64()] ^ k.rk[last + 9u64],
+        AES_SBOX[s[2].to_u64()] ^ k.rk[last + 10u64],
+        AES_SBOX[s[7].to_u64()] ^ k.rk[last + 11u64],
+        AES_SBOX[s[12].to_u64()] ^ k.rk[last + 12u64],
+        AES_SBOX[s[1].to_u64()] ^ k.rk[last + 13u64],
+        AES_SBOX[s[6].to_u64()] ^ k.rk[last + 14u64],
+        AES_SBOX[s[11].to_u64()] ^ k.rk[last + 15u64],
+    ]
+}
+
+/// Decrypts a single 16-byte block with AES.
+pub fn AesKey.decrypt_block(k: AesKey, block: [u8; 16]) -> [u8; 16] {
+    let last = k.rounds * 16u64
+    let s: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        s[i] = block[i] ^ k.rk[last + i]
+    }
+    let round = k.rounds - 1u64
+    while round >= 1u64 {
+        // InvShiftRows + InvSubBytes
+        let t: [u8; 16] = [
+            AES_INV_SBOX[s[0].to_u64()], AES_INV_SBOX[s[13].to_u64()], AES_INV_SBOX[s[10].to_u64()], AES_INV_SBOX[s[7].to_u64()],
+            AES_INV_SBOX[s[4].to_u64()], AES_INV_SBOX[s[1].to_u64()], AES_INV_SBOX[s[14].to_u64()], AES_INV_SBOX[s[11].to_u64()],
+            AES_INV_SBOX[s[8].to_u64()], AES_INV_SBOX[s[5].to_u64()], AES_INV_SBOX[s[2].to_u64()], AES_INV_SBOX[s[15].to_u64()],
+            AES_INV_SBOX[s[12].to_u64()], AES_INV_SBOX[s[9].to_u64()], AES_INV_SBOX[s[6].to_u64()], AES_INV_SBOX[s[3].to_u64()],
+        ]
+        // AddRoundKey
+        let rko = round * 16u64
+        for i in 0u64..16u64 {
+            t[i] = t[i] ^ k.rk[rko + i]
+        }
+        // InvMixColumns
+        for col in 0u64..4u64 {
+            let c = col * 4u64
+            let a0 = t[c]
+            let a1 = t[c + 1u64]
+            let a2 = t[c + 2u64]
+            let a3 = t[c + 3u64]
+            s[c] = gf_mul(a0, 14u8) ^ gf_mul(a1, 11u8) ^ gf_mul(a2, 13u8) ^ gf_mul(a3, 9u8)
+            s[c + 1u64] = gf_mul(a0, 9u8) ^ gf_mul(a1, 14u8) ^ gf_mul(a2, 11u8) ^ gf_mul(a3, 13u8)
+            s[c + 2u64] = gf_mul(a0, 13u8) ^ gf_mul(a1, 9u8) ^ gf_mul(a2, 14u8) ^ gf_mul(a3, 11u8)
+            s[c + 3u64] = gf_mul(a0, 11u8) ^ gf_mul(a1, 13u8) ^ gf_mul(a2, 9u8) ^ gf_mul(a3, 14u8)
+        }
+        round -= 1u64
+    }
+    [
+        AES_INV_SBOX[s[0].to_u64()] ^ k.rk[0],
+        AES_INV_SBOX[s[13].to_u64()] ^ k.rk[1],
+        AES_INV_SBOX[s[10].to_u64()] ^ k.rk[2],
+        AES_INV_SBOX[s[7].to_u64()] ^ k.rk[3],
+        AES_INV_SBOX[s[4].to_u64()] ^ k.rk[4],
+        AES_INV_SBOX[s[1].to_u64()] ^ k.rk[5],
+        AES_INV_SBOX[s[14].to_u64()] ^ k.rk[6],
+        AES_INV_SBOX[s[11].to_u64()] ^ k.rk[7],
+        AES_INV_SBOX[s[8].to_u64()] ^ k.rk[8],
+        AES_INV_SBOX[s[5].to_u64()] ^ k.rk[9],
+        AES_INV_SBOX[s[2].to_u64()] ^ k.rk[10],
+        AES_INV_SBOX[s[15].to_u64()] ^ k.rk[11],
+        AES_INV_SBOX[s[12].to_u64()] ^ k.rk[12],
+        AES_INV_SBOX[s[9].to_u64()] ^ k.rk[13],
+        AES_INV_SBOX[s[6].to_u64()] ^ k.rk[14],
+        AES_INV_SBOX[s[3].to_u64()] ^ k.rk[15],
+    ]
+}
+
+/// Standard AES-CFB-128 encryption with all-zero IV (used by OpenPGP SEIPD v1 without resync).
+pub fn aes_cfb_encrypt_zero_iv(key: [u8], plaintext: [u8]) -> Vec<u8> fails { AesError } {
+    let aes = AesKey.new(key)?
+    let n = plaintext.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let fr: [u8; 16] = [0u8; 16]
+    let pos: u64 = 0u64
+    while pos < n {
+        let fre = aes.encrypt_block(fr)
+        let rem = n - pos
+        let take = if rem < 16u64 { rem } else { 16u64 }
+        for i in 0u64..take {
+            let c = plaintext[pos + i] ^ fre[i]
+            out.push_byte(c)
+            fr[i] = c
+        }
+        pos += take
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Standard AES-CFB-128 decryption with all-zero IV (used by OpenPGP SEIPD v1 without resync).
+pub fn aes_cfb_decrypt_zero_iv(key: [u8], ciphertext: [u8]) -> Vec<u8> fails { AesError } {
+    let aes = AesKey.new(key)?
+    let n = ciphertext.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let fr: [u8; 16] = [0u8; 16]
+    let pos: u64 = 0u64
+    while pos < n {
+        let fre = aes.encrypt_block(fr)
+        let rem = n - pos
+        let take = if rem < 16u64 { rem } else { 16u64 }
+        for i in 0u64..take {
+            let c = ciphertext[pos + i]
+            out.push_byte(c ^ fre[i])
+            fr[i] = c
+        }
+        pos += take
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// RFC 3394 AES Key Wrap (default IV `0xA6A6A6A6A6A6A6A6`). Input length must be a multiple of 8 >= 16.
+pub fn aes_key_wrap(kek: [u8], plaintext: [u8]) -> Vec<u8> fails { AesError } {
+    let plen = plaintext.len()
+    if plen < 16u64 || (plen % 8u64) != 0u64 {
+        fail .InvalidInputLength
+    }
+    let aes = AesKey.new(kek)?
+    let n = plen / 8u64
+    let a: [u8; 8] = [0xa6u8; 8]
+    let r = std.bytes.Bytes.with_capacity(plen)
+    r.push_bytes(plaintext)
+    let rvec = std.bytes.Bytes.into_vec(move r)
+
+    for j in 0u64..6u64 {
+        for i in 1u64..=n {
+            let off = (i - 1u64) * 8u64
+            let blk: [u8; 16] = [0u8; 16]
+            for k in 0u64..8u64 {
+                blk[k] = a[k]
+                blk[8u64 + k] = rvec[off + k]
+            }
+            let b = aes.encrypt_block(blk)
+            let t = n * j + i
+            for k in 0u64..8u64 {
+                let shift = (7u64 - k) * 8u64
+                a[k] = b[k] ^ ((t >> shift) & 0xffu64).to_u8()
+                rvec[off + k] = b[8u64 + k]
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(plen + 8u64)
+    out.push_bytes(a)
+    out.push_bytes(rvec.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// RFC 3394 AES Key Unwrap (verifies default IV `0xA6A6A6A6A6A6A6A6` in constant time).
+pub fn aes_key_unwrap(kek: [u8], ciphertext: [u8]) -> Vec<u8> fails { AesError } {
+    let clen = ciphertext.len()
+    if clen < 24u64 || (clen % 8u64) != 0u64 {
+        fail .InvalidInputLength
+    }
+    let aes = AesKey.new(kek)?
+    let n = (clen / 8u64) - 1u64
+    let a: [u8; 8] = [0u8; 8]
+    for k in 0u64..8u64 {
+        a[k] = ciphertext[k]
+    }
+    let r = std.bytes.Bytes.with_capacity(n * 8u64)
+    r.push_bytes(ciphertext[8u64..clen])
+    let rvec = std.bytes.Bytes.into_vec(move r)
+
+    let j: u64 = 6u64
+    while j > 0u64 {
+        j -= 1u64
+        let i = n
+        while i >= 1u64 {
+            let off = (i - 1u64) * 8u64
+            let t = n * j + i
+            let blk: [u8; 16] = [0u8; 16]
+            for k in 0u64..8u64 {
+                let shift = (7u64 - k) * 8u64
+                blk[k] = a[k] ^ ((t >> shift) & 0xffu64).to_u8()
+                blk[8u64 + k] = rvec[off + k]
+            }
+            let b = aes.decrypt_block(blk)
+            for k in 0u64..8u64 {
+                a[k] = b[k]
+                rvec[off + k] = b[8u64 + k]
+            }
+            i -= 1u64
+        }
+    }
+
+    let expected: [u8; 8] = [0xa6u8; 8]
+    if !std.crypto.ct_eq(a, expected) {
+        fail .IntegrityCheckFailed
+    }
+    rvec
+}
+
