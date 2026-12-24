@@ -359,3 +359,204 @@ pub fn aes_key_unwrap(kek: [u8], ciphertext: [u8]) -> Vec<u8> fails { AesError }
     rvec
 }
 
+// ---- RFC 7253 AES-OCB3 (TAGLEN = 128 bits, nonce 1..=15 octets) -------------
+
+priv fn ocb_xor_block(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = a[i] ^ b[i]
+    }
+    out
+}
+
+priv fn ocb_double(s: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let msb = (s[0] >> 7u8) & 1u8
+    for i in 0u64..15u64 {
+        out[i] = (s[i] << 1u8) | ((s[i + 1u64] >> 7u8) & 1u8)
+    }
+    out[15] = (s[15] << 1u8) ^ (if msb != 0u8 { 0x87u8 } else { 0u8 })
+    out
+}
+
+priv fn ocb_ntz(n: u64) -> u64 {
+    let c: u64 = 0u64
+    let v = n
+    while v > 0u64 && (v & 1u64) == 0u64 {
+        c += 1u64
+        v = v >> 1u64
+    }
+    c
+}
+
+priv fn ocb_l_table(aes: AesKey) -> ([u8; 16], [u8; 16], Vec<[u8; 16]>) {
+    let zeros: [u8; 16] = [0u8; 16]
+    let l_star = aes.encrypt_block(zeros)
+    let l_dollar = ocb_double(l_star)
+    let table: Vec<[u8; 16]> = Vec.with_capacity(32u64)
+    let cur = ocb_double(l_dollar)
+    for _ in 0u64..32u64 {
+        table.push(cur)
+        cur = ocb_double(cur)
+    }
+    (l_star, l_dollar, table)
+}
+
+priv fn ocb_init_offset(aes: AesKey, nonce: [u8]) -> [u8; 16] fails { AesError } {
+    let nlen = nonce.len()
+    if nlen == 0u64 || nlen > 15u64 {
+        fail .InvalidInputLength
+    }
+    // TAGLEN = 128 -> TAGLEN mod 128 = 0 -> top 7 bits of byte 0 are 0.
+    let nonce16: [u8; 16] = [0u8; 16]
+    nonce16[15u64 - nlen] = 0x01u8
+    for i in 0u64..nlen {
+        nonce16[16u64 - nlen + i] = nonce[i]
+    }
+    let bottom = (nonce16[15] & 0x3fu8).to_u64()
+    let top_blk = nonce16
+    top_blk[15] = top_blk[15] & 0xc0u8
+    let ktop = aes.encrypt_block(top_blk)
+    let stretch: [u8; 24] = [0u8; 24]
+    for i in 0u64..16u64 {
+        stretch[i] = ktop[i]
+    }
+    for i in 0u64..8u64 {
+        stretch[16u64 + i] = ktop[i] ^ ktop[i + 1u64]
+    }
+    let byte_off = bottom / 8u64
+    let bit_off = (bottom % 8u64).to_u8()
+    let offset: [u8; 16] = [0u8; 16]
+    if bit_off == 0u8 {
+        for i in 0u64..16u64 {
+            offset[i] = stretch[byte_off + i]
+        }
+    } else {
+        let rshift = 8u8 - bit_off
+        for i in 0u64..16u64 {
+            offset[i] = (stretch[byte_off + i] << bit_off) | (stretch[byte_off + i + 1u64] >> rshift)
+        }
+    }
+    offset
+}
+
+priv fn ocb_hash_aad(aes: AesKey, l_star: [u8; 16], l_tab: [[u8; 16]], aad: [u8]) -> [u8; 16] {
+    let sum: [u8; 16] = [0u8; 16]
+    let offset: [u8; 16] = [0u8; 16]
+    let full = aad.len() / 16u64
+    for i in 1u64..=full {
+        offset = ocb_xor_block(offset, l_tab[ocb_ntz(i)])
+        let base = (i - 1u64) * 16u64
+        let blk: [u8; 16] = [0u8; 16]
+        for k in 0u64..16u64 {
+            blk[k] = aad[base + k] ^ offset[k]
+        }
+        sum = ocb_xor_block(sum, aes.encrypt_block(blk))
+    }
+    let rem = aad.len() - full * 16u64
+    if rem > 0u64 {
+        offset = ocb_xor_block(offset, l_star)
+        let blk: [u8; 16] = [0u8; 16]
+        let base = full * 16u64
+        for k in 0u64..rem {
+            blk[k] = aad[base + k]
+        }
+        blk[rem] = 0x80u8
+        sum = ocb_xor_block(sum, aes.encrypt_block(ocb_xor_block(blk, offset)))
+    }
+    sum
+}
+
+/// RFC 7253 AES-OCB3 encryption with 128-bit authentication tag (returns `ciphertext || tag16`).
+pub fn aes_ocb_encrypt(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { AesError } {
+    let aes = AesKey.new(key)?
+    let (l_star, l_dollar, l_tab) = ocb_l_table(aes)
+    let offset = ocb_init_offset(aes, nonce)?
+    let checksum: [u8; 16] = [0u8; 16]
+    let out = std.bytes.Bytes.with_capacity(plaintext.len() + 16u64)
+
+    let full = plaintext.len() / 16u64
+    for i in 1u64..=full {
+        offset = ocb_xor_block(offset, l_tab[ocb_ntz(i)])
+        let base = (i - 1u64) * 16u64
+        let pblk: [u8; 16] = [0u8; 16]
+        for k in 0u64..16u64 {
+            pblk[k] = plaintext[base + k]
+        }
+        let cblk = ocb_xor_block(aes.encrypt_block(ocb_xor_block(pblk, offset)), offset)
+        out.push_bytes(cblk)
+        checksum = ocb_xor_block(checksum, pblk)
+    }
+
+    let rem = plaintext.len() - full * 16u64
+    if rem > 0u64 {
+        offset = ocb_xor_block(offset, l_star)
+        let pad = aes.encrypt_block(offset)
+        let base = full * 16u64
+        let pstar: [u8; 16] = [0u8; 16]
+        for k in 0u64..rem {
+            let pb = plaintext[base + k]
+            out.push_byte(pb ^ pad[k])
+            pstar[k] = pb
+        }
+        pstar[rem] = 0x80u8
+        checksum = ocb_xor_block(checksum, pstar)
+    }
+
+    let tag_in = ocb_xor_block(ocb_xor_block(checksum, offset), l_dollar)
+    let tag = ocb_xor_block(aes.encrypt_block(tag_in), ocb_hash_aad(aes, l_star, l_tab.view_of(), aad))
+    out.push_bytes(tag)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// RFC 7253 AES-OCB3 decryption with 128-bit authentication tag (`ct_with_tag = ciphertext || tag16`).
+pub fn aes_ocb_decrypt(key: [u8], nonce: [u8], aad: [u8], ct_with_tag: [u8]) -> Vec<u8> fails { AesError } {
+    if ct_with_tag.len() < 16u64 {
+        fail .InvalidInputLength
+    }
+    let aes = AesKey.new(key)?
+    let (l_star, l_dollar, l_tab) = ocb_l_table(aes)
+    let offset = ocb_init_offset(aes, nonce)?
+    let checksum: [u8; 16] = [0u8; 16]
+
+    let clen = ct_with_tag.len() - 16u64
+    let ct = ct_with_tag[0u64..clen]
+    let got_tag = ct_with_tag[clen..ct_with_tag.len()]
+    let out = std.bytes.Bytes.with_capacity(clen)
+
+    let full = clen / 16u64
+    for i in 1u64..=full {
+        offset = ocb_xor_block(offset, l_tab[ocb_ntz(i)])
+        let base = (i - 1u64) * 16u64
+        let cblk: [u8; 16] = [0u8; 16]
+        for k in 0u64..16u64 {
+            cblk[k] = ct[base + k]
+        }
+        let pblk = ocb_xor_block(aes.decrypt_block(ocb_xor_block(cblk, offset)), offset)
+        out.push_bytes(pblk)
+        checksum = ocb_xor_block(checksum, pblk)
+    }
+
+    let rem = clen - full * 16u64
+    if rem > 0u64 {
+        offset = ocb_xor_block(offset, l_star)
+        let pad = aes.encrypt_block(offset)
+        let base = full * 16u64
+        let pstar: [u8; 16] = [0u8; 16]
+        for k in 0u64..rem {
+            let pb = ct[base + k] ^ pad[k]
+            out.push_byte(pb)
+            pstar[k] = pb
+        }
+        pstar[rem] = 0x80u8
+        checksum = ocb_xor_block(checksum, pstar)
+    }
+
+    let tag_in = ocb_xor_block(ocb_xor_block(checksum, offset), l_dollar)
+    let want_tag = ocb_xor_block(aes.encrypt_block(tag_in), ocb_hash_aad(aes, l_star, l_tab.view_of(), aad))
+    if !std.crypto.ct_eq(got_tag, want_tag) {
+        fail .IntegrityCheckFailed
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+

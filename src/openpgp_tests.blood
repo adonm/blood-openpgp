@@ -74,3 +74,138 @@ test "openpgp: Ed25519+Cv25519 keygen, serialize/parse, armor, encrypt+sign, dec
         assert !dec_wrong_signer.verified
     }
 }
+
+test "aes_ocb: RFC 7253 Appendix A vectors and 15-byte OpenPGP SEIPD v2 nonce" {
+    let k = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f")?
+
+    // Vector 0: empty A, empty P
+    let n0 = std.enc.hex_decode_vec("bbaa99887766554433221100")?
+    let c0 = aes_ocb_encrypt(k.view_of(), n0.view_of(), [], [])?
+    assert std.enc.hex_str(c0.view_of()) == "785407bfffc8ad9edcc5520ac9111ee6"
+    assert aes_ocb_decrypt(k.view_of(), n0.view_of(), [], c0.view_of())?.is_empty()
+
+    // Vector 1: 8-byte A, 8-byte P
+    let n1 = std.enc.hex_decode_vec("bbaa99887766554433221101")?
+    let ap8 = std.enc.hex_decode_vec("0001020304050607")?
+    let c1 = aes_ocb_encrypt(k.view_of(), n1.view_of(), ap8.view_of(), ap8.view_of())?
+    assert std.enc.hex_str(c1.view_of()) == "6820b3657b6f615a5725bda0d3b4eb3a257c9af1f8f03009"
+    assert aes_ocb_decrypt(k.view_of(), n1.view_of(), ap8.view_of(), c1.view_of())? == ap8
+
+    // Vector 13: 40-byte A, 40-byte P (multi-block + partial block)
+    let n13 = std.enc.hex_decode_vec("bbaa9988776655443322110d")?
+    let ap40 = std.enc.hex_decode_vec("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627")?
+    let c13 = aes_ocb_encrypt(k.view_of(), n13.view_of(), ap40.view_of(), ap40.view_of())?
+    assert std.enc.hex_str(c13.view_of()) == "d5ca91748410c1751ff8a2f618255b68a0a12e093ff454606e59f9c1d0ddc54b65e8628e568bad7aed07ba06a4a69483a7035490c5769e60"
+    assert aes_ocb_decrypt(k.view_of(), n13.view_of(), ap40.view_of(), c13.view_of())? == ap40
+
+    // Vector 15: empty A, 40-byte P
+    let n15 = std.enc.hex_decode_vec("bbaa9988776655443322110f")?
+    let c15 = aes_ocb_encrypt(k.view_of(), n15.view_of(), [], ap40.view_of())?
+    assert std.enc.hex_str(c15.view_of()) == "4412923493c57d5de0d700f753cce0d1d2d95060122e9f15a5ddbfc5787e50b5cc55ee507bcb084e479ad363ac366b95a98ca5f3000b1479"
+    assert aes_ocb_decrypt(k.view_of(), n15.view_of(), [], c15.view_of())? == ap40
+
+    // 15-byte OpenPGP SEIPD v2 OCB nonce round-trip & tamper rejection
+    let n15b = std.enc.hex_decode_vec("010203040506070000000000000000")?
+    let aad = std.enc.hex_decode_vec("d202070207")?
+    let pt = std.bytes.of_str("Delta Chat SEIPD v2 OCB payload!")
+    let ct = aes_ocb_encrypt(k.view_of(), n15b.view_of(), aad.view_of(), pt.view_of())?
+    assert aes_ocb_decrypt(k.view_of(), n15b.view_of(), aad.view_of(), ct.view_of())? == pt
+    let bad = ct.clone()
+    bad[0] = bad[0] ^ 1u8
+    assert (try aes_ocb_decrypt(k.view_of(), n15b.view_of(), aad.view_of(), bad.view_of())) is .Err(AesError.IntegrityCheckFailed)
+}
+
+test "openpgp: RFC 9580 anonymous PKESK v6 + SEIPD v2 AES-128-OCB decrypt and verify" {
+    provide { std.sys.Host } {
+        let alice = pgp_generate_keypair("alice@nine.testrun.org", 1798043685u32)?
+        let bob = pgp_generate_keypair("bob@nine.testrun.org", 1798043685u32)?
+        let bob_pub = bob.public_key()
+
+        // Build inner signed literal packet (signed by Alice)
+        let payload = std.bytes.of_str("Secure-Join: vc-request-with-auth\r\n")
+        let lit = std.bytes.Bytes.new()
+        lit.push_byte(0x62u8)
+        lit.push_byte(0u8)
+        lit.push_u32_be(1798043700u32)
+        lit.push_bytes(payload.view_of())
+        let created_be: [u8; 4] = [0x6bu8, 0x2bu8, 0xf8u8, 0x34u8]
+        let hashed = std.bytes.Bytes.new()
+        push_subpacket(mut hashed, 2u8, created_be)
+        let sig_body = build_v4_ed25519_sig(0x00u8, payload.view_of(), hashed.view_of(), [], alice.primary_seed)
+        let inner = std.bytes.Bytes.new()
+        push_new_packet(mut inner, PGP_TAG_LITERAL, lit.view_of())
+        push_new_packet(mut inner, PGP_TAG_SIG, sig_body.view_of())
+
+        // Build anonymous v6 PKESK (fp_len = 0, no sym_algo prefix) for Bob's Cv25519 subkey
+        let session_key = std.enc.hex_decode_vec("112233445566778899aabbccddeeff00")?
+        let eph_priv: [u8; 32] = [0x42u8; 32]
+        eph_priv[0] = eph_priv[0] & 248u8
+        eph_priv[31] = (eph_priv[31] & 127u8) | 64u8
+        let eph_pub = std.crypto.x25519_public(eph_priv)
+        let shared_z = (try std.crypto.x25519_shared(eph_priv, bob_pub.sub_pub)).ok() ?? [0u8; 32]
+        let kek = ecdh_kdf_kek(shared_z, bob_pub.sub_fpr, bob_pub.sub_kdf_hash, bob_pub.sub_kdf_sym)?
+
+        // v6 ECDH wrapped m = session_key(16) || checksum(2) || pkcs5_pad(6 * 0x06) = 24 bytes
+        let m = std.bytes.Bytes.new()
+        m.push_bytes(session_key.view_of())
+        let csum: u32 = 0u32
+        for i in 0u64..16u64 { csum = (csum + session_key[i].to_u32()) & 0xffffu32 }
+        m.push_u16_be(csum.to_u16())
+        for _ in 0u64..6u64 { m.push_byte(6u8) }
+        let wrapped = aes_key_wrap(kek.view_of(), m.view_of())?
+
+        let pkesk6 = std.bytes.Bytes.new()
+        pkesk6.push_byte(6u8) // PKESK v6
+        pkesk6.push_byte(0u8) // anonymous recipient (fp_len = 0)
+        pkesk6.push_byte(PGP_ALGO_ECDH)
+        let eph_pt: [u8; 33] = [0u8; 33]
+        eph_pt[0] = 0x40u8
+        for i in 0u64..32u64 { eph_pt[1u64 + i] = eph_pub[i] }
+        push_mpi(mut pkesk6, eph_pt)
+        pkesk6.push_byte(wrapped.len().to_u8())
+        pkesk6.push_bytes(wrapped.view_of())
+
+        // Build RFC 9580 SEIPD v2 (AES-128=7, OCB=2, chunk_byte=0 -> 64B chunks so multi-chunk is exercised!)
+        let salt: [u8; 32] = [0x99u8; 32]
+        let info: [u8; 5] = [0xd2u8, 2u8, PGP_SYM_AES128, 2u8, 0u8]
+        let prk = std.crypto.hkdf_sha256_extract(salt, session_key.view_of())
+        let okm = (try std.crypto.hkdf_sha256_expand(prk, info, 16u64 + 7u64)).ok() ?? []
+        let aead_key = okm.view_of()[0u64..16u64]
+        let iv = okm.view_of()[16u64..23u64]
+
+        let seipd2 = std.bytes.Bytes.new()
+        seipd2.push_byte(2u8)
+        seipd2.push_byte(PGP_SYM_AES128)
+        seipd2.push_byte(2u8) // OCB
+        seipd2.push_byte(0u8) // chunk_size = 64 bytes
+        seipd2.push_bytes(salt)
+        let iview = inner.view_of()
+        let pos: u64 = 0u64
+        let cidx: u64 = 0u64
+        while pos < iview.len() {
+            let end = if pos + 64u64 < iview.len() { pos + 64u64 } else { iview.len() }
+            let n = seipd_v2_chunk_nonce(iv, cidx)
+            let chunk_ct = aes_ocb_encrypt(aead_key, n.view_of(), info, iview[pos..end])?
+            seipd2.push_bytes(chunk_ct.view_of())
+            pos = end
+            cidx += 1u64
+        }
+        let final_aad: [u8; 13] = [0u8; 13]
+        for i in 0u64..5u64 { final_aad[i] = info[i] }
+        let total = iview.len()
+        for i in 0u64..8u64 { final_aad[5u64 + i] = ((total >> ((7u64 - i) * 8u64)) & 0xffu64).to_u8() }
+        let fn_nonce = seipd_v2_chunk_nonce(iv, cidx)
+        let ftag = aes_ocb_encrypt(aead_key, fn_nonce.view_of(), final_aad, [])?
+        seipd2.push_bytes(ftag.view_of())
+
+        let wire = std.bytes.Bytes.new()
+        push_new_packet(mut wire, PGP_TAG_PKESK, pkesk6.view_of())
+        push_new_packet(mut wire, PGP_TAG_SEIPD, seipd2.view_of())
+
+        let dec = pgp_decrypt_and_verify(bob, wire.view_of(), .Some(alice.public_key()))?
+        assert dec.encrypted
+        assert dec.signed
+        assert dec.verified
+        assert dec.plaintext == payload
+    }
+}

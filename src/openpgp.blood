@@ -995,19 +995,39 @@ priv struct DecryptedSessionKey {
 priv fn try_decrypt_pkesk(sk: PgpSecretKey, body: [u8]) -> Option<DecryptedSessionKey> {
     if body.len() < 12u64 { return .None }
     let ver = body[0]
-    if ver != 3u8 { return .None }
-    let target_id = body[1u64..9u64]
-    let our_sub_id = pgp_key_id(sk.sub_fpr)
-    let is_wildcard = true
-    for i in 0u64..8u64 {
-        if target_id[i] != 0u8 { is_wildcard = false }
-    }
-    if !is_wildcard && !slice_eq(target_id, our_sub_id) {
+    let pos: u64 = 0u64
+    if ver == 3u8 {
+        let target_id = body[1u64..9u64]
+        let our_sub_id = pgp_key_id(sk.sub_fpr)
+        let is_wildcard = true
+        for i in 0u64..8u64 {
+            if target_id[i] != 0u8 { is_wildcard = false }
+        }
+        if !is_wildcard && !slice_eq(target_id, our_sub_id) {
+            return .None
+        }
+        pos = 9u64
+    } else if ver == 6u8 {
+        // RFC 9580 §5.1.2: [ver=6, fp_len, (key_ver, fpr...)?, algo, ...]
+        let fp_field_len = body[1].to_u64()
+        pos = 2u64
+        if pos + fp_field_len >= body.len() { return .None }
+        if fp_field_len > 0u64 {
+            let key_ver = body[pos]
+            let target_fpr = body[(pos + 1u64)..(pos + fp_field_len)]
+            if key_ver != 4u8 || !slice_eq(target_fpr, sk.sub_fpr) {
+                return .None
+            }
+        }
+        pos += fp_field_len
+    } else {
         return .None
     }
-    let algo = body[9]
+
+    if pos >= body.len() { return .None }
+    let algo = body[pos]
+    pos += 1u64
     if algo != PGP_ALGO_ECDH { return .None }
-    let pos: u64 = 10u64
     let .Ok(eph_mpi) = (try read_mpi(body, mut pos)) else { return .None }
     if eph_mpi.len() != 33u64 || eph_mpi[0] != 0x40u8 { return .None }
     let eph_pub: [u8; 32] = [0u8; 32]
@@ -1028,19 +1048,34 @@ priv fn try_decrypt_pkesk(sk: PgpSecretKey, body: [u8]) -> Option<DecryptedSessi
         if m[i].to_u64() != pad { return .None }
     }
     let unpadded_len = m.len() - pad
-    if unpadded_len < 4u64 { return .None }
-    let sym_algo = m[0]
-    let .Ok(klen) = (try sym_key_len(sym_algo)) else { return .None }
-    if unpadded_len != 1u64 + klen + 2u64 { return .None }
-    let csum_got = read_u16_be(m.view_of(), 1u64 + klen).to_u32()
+    if ver == 3u8 {
+        if unpadded_len < 4u64 { return .None }
+        let sym_algo = m[0]
+        let .Ok(klen) = (try sym_key_len(sym_algo)) else { return .None }
+        if unpadded_len != 1u64 + klen + 2u64 { return .None }
+        let csum_got = read_u16_be(m.view_of(), 1u64 + klen).to_u32()
+        let csum_want: u32 = 0u32
+        for i in 0u64..klen {
+            csum_want = (csum_want + m[1u64 + i].to_u32()) & 0xffffu32
+        }
+        if csum_got != csum_want { return .None }
+        let key_b = std.bytes.Bytes.with_capacity(klen)
+        key_b.push_bytes(m.view_of()[1u64..(1u64 + klen)])
+        return .Some(DecryptedSessionKey { sym_algo, key: std.bytes.Bytes.into_vec(move key_b) })
+    }
+    // RFC 9580 §5.1.5 v6 PKESK ECDH: no sym_algo prefix; payload is session_key || checksum16
+    if unpadded_len < 18u64 { return .None }
+    let klen = unpadded_len - 2u64
+    if klen != 16u64 && klen != 24u64 && klen != 32u64 { return .None }
+    let csum_got = read_u16_be(m.view_of(), klen).to_u32()
     let csum_want: u32 = 0u32
     for i in 0u64..klen {
-        csum_want = (csum_want + m[1u64 + i].to_u32()) & 0xffffu32
+        csum_want = (csum_want + m[i].to_u32()) & 0xffffu32
     }
     if csum_got != csum_want { return .None }
     let key_b = std.bytes.Bytes.with_capacity(klen)
-    key_b.push_bytes(m.view_of()[1u64..(1u64 + klen)])
-    .Some(DecryptedSessionKey { sym_algo, key: std.bytes.Bytes.into_vec(move key_b) })
+    key_b.push_bytes(m.view_of()[0u64..klen])
+    .Some(DecryptedSessionKey { sym_algo: 0u8, key: std.bytes.Bytes.into_vec(move key_b) })
 }
 
 // ---- Encrypt + Sign & Decrypt + Verify --------------------------------------
@@ -1082,6 +1117,12 @@ pub fn pgp_encrypt_and_sign(
     let hashed_subs = std.bytes.Bytes.new()
     push_subpacket(mut hashed_subs, 33u8, issuer_fpr_val)
     push_subpacket(mut hashed_subs, 2u8, created_be)
+    for i in 0u64..recipients.len() {
+        let irf: [u8; 21] = [0u8; 21]
+        irf[0] = 4u8
+        for k in 0u64..20u64 { irf[1u64 + k] = recipients[i].primary_fpr[k] }
+        push_subpacket(mut hashed_subs, 35u8, irf)
+    }
     let unhashed_subs = std.bytes.Bytes.new()
     push_subpacket(mut unhashed_subs, 16u8, pgp_key_id(signer.primary_fpr))
 
@@ -1169,30 +1210,49 @@ priv fn decrypt_seipd_v1(session_key: [u8], ct: [u8]) -> Vec<u8> fails { PgpErro
     std.bytes.Bytes.into_vec(move inner)
 }
 
+priv fn seipd_v2_chunk_nonce(iv: [u8], chunk_idx: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(iv.len() + 8u64)
+    out.push_bytes(iv)
+    for i in 0u64..8u64 {
+        let shift = (7u64 - i) * 8u64
+        out.push_byte(((chunk_idx >> shift) & 0xffu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 priv fn decrypt_seipd_v2(session_key: [u8], body: [u8]) -> Vec<u8> fails { PgpError } {
-    // RFC 9580 SEIPD v2: [ver=2, cipher, aead, chunk_byte, salt[32], chunks..., final_tag[16]]
+    // RFC 9580 §5.13.2 SEIPD v2: [ver=2, cipher, aead, chunk_byte, salt[32], chunks..., final_tag[16]]
     if body.len() < 36u64 + 16u64 {
         fail PgpError { msg: "SEIPD v2 body too short" }
     }
     let cipher_algo = body[1]
     let aead_algo = body[2]
     let chunk_byte = body[3]
-    if aead_algo != 3u8 {
-        fail PgpError { msg: "SEIPD v2 unsupported AEAD algo ${aead_algo} (only AES-GCM=3 supported)" }
+    if chunk_byte > 16u8 {
+        fail PgpError { msg: "SEIPD v2 invalid chunk size octet ${chunk_byte}" }
     }
+    // AEAD algo: 2 = OCB (15-byte nonce -> 7-byte IV), 3 = GCM (12-byte nonce -> 4-byte IV)
+    let nonce_len: u64 = if aead_algo == 2u8 {
+        15u64
+    } else if aead_algo == 3u8 {
+        12u64
+    } else {
+        fail PgpError { msg: "SEIPD v2 unsupported AEAD algo ${aead_algo} (supported: OCB=2, GCM=3)" }
+    }
+    let iv_len = nonce_len - 8u64
     let key_len = sym_key_len(cipher_algo)?
-    if key_len != 16u64 && key_len != 32u64 {
+    if aead_algo == 3u8 && key_len != 16u64 && key_len != 32u64 {
         fail PgpError { msg: "SEIPD v2 AES-GCM requires AES-128 or AES-256" }
     }
     let salt = body[4u64..36u64]
     let info: [u8; 5] = [0xd2u8, 2u8, cipher_algo, aead_algo, chunk_byte]
     let prk = std.crypto.hkdf_sha256_extract(salt, session_key)
-    let okm = match (try std.crypto.hkdf_sha256_expand(prk, info, key_len + 12u64)) {
+    let okm = match (try std.crypto.hkdf_sha256_expand(prk, info, key_len + iv_len)) {
         .Ok(v) => v,
         .Err(_) => fail PgpError { msg: "SEIPD v2 HKDF expand failed" },
     }
     let aead_key = okm.view_of()[0u64..key_len]
-    let base_nonce = okm.view_of()[key_len..(key_len + 12u64)]
+    let iv = okm.view_of()[key_len..(key_len + iv_len)]
 
     let chunk_size = 1u64 << (chunk_byte.to_u64() + 6u64)
     let ct_all = body[36u64..body.len()]
@@ -1213,19 +1273,25 @@ priv fn decrypt_seipd_v2(session_key: [u8], body: [u8]) -> Vec<u8> fails { PgpEr
         if take < 16u64 {
             fail PgpError { msg: "SEIPD v2 truncated AEAD chunk" }
         }
-        let nonce: [u8; 12] = [0u8; 12]
-        for i in 0u64..12u64 { nonce[i] = base_nonce[i] }
-        for i in 0u64..8u64 {
-            let shift = (7u64 - i) * 8u64
-            nonce[4u64 + i] = nonce[4u64 + i] ^ ((chunk_idx >> shift) & 0xffu64).to_u8()
-        }
+        let nonce_v = seipd_v2_chunk_nonce(iv, chunk_idx)
         let sealed_chunk = ct_all[pos..(pos + take)]
-        chunk_buf.clear()
-        if (try std.crypto.aes_gcm_open(aead_key, nonce, info, sealed_chunk, mut chunk_buf)) is .Err(_) {
-            fail PgpError { msg: "SEIPD v2 chunk authentication failed" }
+        if aead_algo == 2u8 {
+            let dec = match (try aes_ocb_decrypt(aead_key, nonce_v.view_of(), info, sealed_chunk)) {
+                .Ok(d) => d,
+                .Err(_) => fail PgpError { msg: "SEIPD v2 OCB chunk authentication failed" },
+            }
+            out.push_bytes(dec.view_of())
+            total_plain += dec.len()
+        } else {
+            let n12: [u8; 12] = [0u8; 12]
+            for i in 0u64..12u64 { n12[i] = nonce_v[i] }
+            chunk_buf.clear()
+            if (try std.crypto.aes_gcm_open(aead_key, n12, info, sealed_chunk, mut chunk_buf)) is .Err(_) {
+                fail PgpError { msg: "SEIPD v2 GCM chunk authentication failed" }
+            }
+            out.push_bytes(chunk_buf.view_of())
+            total_plain += chunk_buf.len()
         }
-        out.push_bytes(chunk_buf.view_of())
-        total_plain += chunk_buf.len()
         pos += take
         chunk_idx += 1u64
     }
@@ -1237,15 +1303,18 @@ priv fn decrypt_seipd_v2(session_key: [u8], body: [u8]) -> Vec<u8> fails { PgpEr
         let shift = (7u64 - i) * 8u64
         final_aad[5u64 + i] = ((total_plain >> shift) & 0xffu64).to_u8()
     }
-    let final_nonce: [u8; 12] = [0u8; 12]
-    for i in 0u64..12u64 { final_nonce[i] = base_nonce[i] }
-    for i in 0u64..8u64 {
-        let shift = (7u64 - i) * 8u64
-        final_nonce[4u64 + i] = final_nonce[4u64 + i] ^ ((chunk_idx >> shift) & 0xffu64).to_u8()
-    }
-    chunk_buf.clear()
-    if (try std.crypto.aes_gcm_open(aead_key, final_nonce, final_aad, final_tag, mut chunk_buf)) is .Err(_) {
-        fail PgpError { msg: "SEIPD v2 final authentication tag failed" }
+    let final_nonce_v = seipd_v2_chunk_nonce(iv, chunk_idx)
+    if aead_algo == 2u8 {
+        if (try aes_ocb_decrypt(aead_key, final_nonce_v.view_of(), final_aad, final_tag)) is .Err(_) {
+            fail PgpError { msg: "SEIPD v2 OCB final authentication tag failed" }
+        }
+    } else {
+        let n12: [u8; 12] = [0u8; 12]
+        for i in 0u64..12u64 { n12[i] = final_nonce_v[i] }
+        chunk_buf.clear()
+        if (try std.crypto.aes_gcm_open(aead_key, n12, final_aad, final_tag, mut chunk_buf)) is .Err(_) {
+            fail PgpError { msg: "SEIPD v2 GCM final authentication tag failed" }
+        }
     }
     std.bytes.Bytes.into_vec(move out)
 }

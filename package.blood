@@ -4,7 +4,7 @@
 /// Zero `unsafe`, zero FFI, zero runtime dependencies, `caps: [.Random]`.
 Package {
     name: "openpgp"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Random]
     test_caps: [.Random]
     batches: [
