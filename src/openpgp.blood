@@ -504,6 +504,44 @@ priv fn append_secret_mpi_s2k0(mut out: std.bytes.Bytes, scalar: [u8; 32]) {
     out.push_u16_be(csum.to_u16())
 }
 
+priv fn random_x25519_scalar(err_msg: str) -> [u8; 32]
+    needs { std.sys.Random }
+    fails { PgpError } {
+    match (try std.sys.Random.bytes(32u64)) {
+        .Ok(v) if v.len() == 32u64 => {
+            let a: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 { a[i] = v[i] }
+            // RFC 7748 clamping
+            a[0] = a[0] & 248u8
+            a[31] = (a[31] & 127u8) | 64u8
+            a
+        }
+        _ => fail PgpError { msg: err_msg.clone() },
+    }
+}
+
+priv fn v4_fpr_subpacket(fpr: [u8; 20]) -> [u8; 21] {
+    let out: [u8; 21] = [0u8; 21]
+    out[0] = 4u8
+    for i in 0u64..20u64 { out[1u64 + i] = fpr[i] }
+    out
+}
+
+priv fn push_v4_sig_meta_subpackets(
+    mut out: std.bytes.Bytes,
+    issuer_fpr: [u8; 20],
+    created_unix_s: u32,
+) {
+    let created_be: [u8; 4] = [
+        ((created_unix_s >> 24u32) & 0xffu32).to_u8(),
+        ((created_unix_s >> 16u32) & 0xffu32).to_u8(),
+        ((created_unix_s >> 8u32) & 0xffu32).to_u8(),
+        (created_unix_s & 0xffu32).to_u8(),
+    ]
+    push_subpacket(mut out, 33u8, v4_fpr_subpacket(issuer_fpr))
+    push_subpacket(mut out, 2u8, created_be)
+}
+
 /// Generates a fresh OpenPGP v4 Ed25519 + Curve25519 ECDH keypair suitable for Delta Chat / Autocrypt.
 pub fn pgp_generate_keypair(email: str, created_unix_s: u32) -> PgpSecretKey
     needs { std.sys.Random }
@@ -516,17 +554,7 @@ pub fn pgp_generate_keypair(email: str, created_unix_s: u32) -> PgpSecretKey
         }
         _ => fail PgpError { msg: "CSPRNG failed for Ed25519 seed" },
     }
-    let x_scalar = match (try std.sys.Random.bytes(32u64)) {
-        .Ok(v) if v.len() == 32u64 => {
-            let a: [u8; 32] = [0u8; 32]
-            for i in 0u64..32u64 { a[i] = v[i] }
-            // RFC 7748 clamping
-            a[0] = a[0] & 248u8
-            a[31] = (a[31] & 127u8) | 64u8
-            a
-        }
-        _ => fail PgpError { msg: "CSPRNG failed for X25519 scalar" },
-    }
+    let x_scalar = random_x25519_scalar("CSPRNG failed for X25519 scalar")?
 
     let ed_pub = std.crypto.ed25519_public(ed_seed)
     let x_pub = std.crypto.x25519_public(x_scalar)
@@ -540,19 +568,8 @@ pub fn pgp_generate_keypair(email: str, created_unix_s: u32) -> PgpSecretKey
     let uid_bytes = std.bytes.of_str(uid)
 
     // Self-signature (0x13) over primary key + UID
-    let created_be: [u8; 4] = [
-        ((created_unix_s >> 24u32) & 0xffu32).to_u8(),
-        ((created_unix_s >> 16u32) & 0xffu32).to_u8(),
-        ((created_unix_s >> 8u32) & 0xffu32).to_u8(),
-        (created_unix_s & 0xffu32).to_u8(),
-    ]
-    let issuer_fpr_val: [u8; 21] = [0u8; 21]
-    issuer_fpr_val[0] = 4u8
-    for i in 0u64..20u64 { issuer_fpr_val[1u64 + i] = primary_fpr[i] }
-
     let self_hashed = std.bytes.Bytes.new()
-    push_subpacket(mut self_hashed, 33u8, issuer_fpr_val)
-    push_subpacket(mut self_hashed, 2u8, created_be)
+    push_v4_sig_meta_subpackets(mut self_hashed, primary_fpr, created_unix_s)
     push_subpacket(mut self_hashed, 27u8, [0x03u8]) // Certify + Sign
     push_subpacket(mut self_hashed, 11u8, [PGP_SYM_AES128, PGP_SYM_AES256]) // Preferred symmetric
     push_subpacket(mut self_hashed, 21u8, [PGP_HASH_SHA256, PGP_HASH_SHA512]) // Preferred hash
@@ -573,8 +590,7 @@ pub fn pgp_generate_keypair(email: str, created_unix_s: u32) -> PgpSecretKey
 
     // Subkey binding signature (0x18)
     let sub_hashed = std.bytes.Bytes.new()
-    push_subpacket(mut sub_hashed, 33u8, issuer_fpr_val)
-    push_subpacket(mut sub_hashed, 2u8, created_be)
+    push_v4_sig_meta_subpackets(mut sub_hashed, primary_fpr, created_unix_s)
     push_subpacket(mut sub_hashed, 27u8, [0x0cu8]) // Encrypt comms + storage
 
     let sub_prefix = std.bytes.Bytes.new()
@@ -740,115 +756,109 @@ priv fn parse_key_packet_body(body: [u8], is_secret: bool) -> ParsedKeyMaterial 
     }
 }
 
+priv struct ParsedKeyAcc {
+    has_primary: bool = false,
+    primary_pub: [u8; 32] = [0u8; 32],
+    primary_fpr: [u8; 20] = [0u8; 20],
+    primary_created: u32 = 0u32,
+    has_subkey: bool = false,
+    sub_pub: [u8; 32] = [0u8; 32],
+    sub_fpr: [u8; 20] = [0u8; 20],
+    sub_created: u32 = 0u32,
+    sub_kdf_hash: u8 = PGP_HASH_SHA256,
+    sub_kdf_sym: u8 = PGP_SYM_AES128,
+    user_id: str = "",
+}
+
+priv fn ParsedKeyAcc.set_primary(mut acc: ParsedKeyAcc, km: ParsedKeyMaterial) {
+    acc.primary_pub = km.pub32
+    acc.primary_fpr = km.fpr
+    acc.primary_created = km.created
+    acc.has_primary = true
+}
+
+priv fn ParsedKeyAcc.set_subkey(mut acc: ParsedKeyAcc, km: ParsedKeyMaterial) {
+    acc.sub_pub = km.pub32
+    acc.sub_fpr = km.fpr
+    acc.sub_created = km.created
+    acc.sub_kdf_hash = km.kdf_hash
+    acc.sub_kdf_sym = km.kdf_sym
+    acc.has_subkey = true
+}
+
 /// Parses a binary OpenPGP v4 Transferable Public Key (Ed25519 + optional Curve25519 subkey).
 pub fn pgp_parse_public_key(raw: [u8]) -> PgpPublicKey fails { PgpError } {
     let pkts = parse_packets(raw)?
-    let has_primary = false
-    let primary_pub: [u8; 32] = [0u8; 32]
-    let primary_fpr: [u8; 20] = [0u8; 20]
-    let primary_created: u32 = 0u32
-    let has_subkey = false
-    let sub_pub: [u8; 32] = [0u8; 32]
-    let sub_fpr: [u8; 20] = [0u8; 20]
-    let sub_created: u32 = 0u32
-    let sub_kdf_hash: u8 = PGP_HASH_SHA256
-    let sub_kdf_sym: u8 = PGP_SYM_AES128
-    let user_id: str = ""
+    let acc = ParsedKeyAcc {}
 
     for pkt in pkts {
-        if (pkt.tag == PGP_TAG_PUBLIC_KEY || pkt.tag == PGP_TAG_SECRET_KEY) && !has_primary {
+        if (pkt.tag == PGP_TAG_PUBLIC_KEY || pkt.tag == PGP_TAG_SECRET_KEY) && !acc.has_primary {
             let km = parse_key_packet_body(pkt.body.view_of(), pkt.tag == PGP_TAG_SECRET_KEY)?
             if km.algo != PGP_ALGO_EDDSA {
                 fail PgpError { msg: "primary key is not Ed25519" }
             }
-            primary_pub = km.pub32
-            primary_fpr = km.fpr
-            primary_created = km.created
-            has_primary = true
-        } else if (pkt.tag == PGP_TAG_PUBLIC_SUBKEY || pkt.tag == PGP_TAG_SECRET_SUBKEY) && !has_subkey {
+            acc.set_primary(km)
+        } else if (pkt.tag == PGP_TAG_PUBLIC_SUBKEY || pkt.tag == PGP_TAG_SECRET_SUBKEY) && !acc.has_subkey {
             if (try parse_key_packet_body(pkt.body.view_of(), pkt.tag == PGP_TAG_SECRET_SUBKEY)) is .Ok(km) {
                 if km.algo == PGP_ALGO_ECDH {
-                    sub_pub = km.pub32
-                    sub_fpr = km.fpr
-                    sub_created = km.created
-                    sub_kdf_hash = km.kdf_hash
-                    sub_kdf_sym = km.kdf_sym
-                    has_subkey = true
+                    acc.set_subkey(km)
                 }
             }
-        } else if pkt.tag == PGP_TAG_USER_ID && user_id.is_empty() {
-            user_id = (try std.text.from_utf8_slice(pkt.body.view_of())).ok() ?? ""
+        } else if pkt.tag == PGP_TAG_USER_ID && acc.user_id.is_empty() {
+            acc.user_id = (try std.text.from_utf8_slice(pkt.body.view_of())).ok() ?? ""
         }
     }
-    if !has_primary {
+    if !acc.has_primary {
         fail PgpError { msg: "no primary public key packet found" }
     }
     let copy = std.bytes.Bytes.with_capacity(raw.len())
     copy.push_bytes(raw)
     PgpPublicKey {
         raw_bytes: std.bytes.Bytes.into_vec(move copy),
-        primary_pub,
-        primary_fpr,
-        primary_created,
-        sub_pub,
-        sub_fpr,
-        sub_created,
-        sub_kdf_hash,
-        sub_kdf_sym,
-        has_subkey,
-        user_id,
+        primary_pub: acc.primary_pub,
+        primary_fpr: acc.primary_fpr,
+        primary_created: acc.primary_created,
+        sub_pub: acc.sub_pub,
+        sub_fpr: acc.sub_fpr,
+        sub_created: acc.sub_created,
+        sub_kdf_hash: acc.sub_kdf_hash,
+        sub_kdf_sym: acc.sub_kdf_sym,
+        has_subkey: acc.has_subkey,
+        user_id: acc.user_id,
     }
 }
 
 /// Parses a binary OpenPGP v4 Transferable Secret Key (as stored in `dc.db` `keypairs.private_key`).
 pub fn pgp_parse_secret_key(raw: [u8]) -> PgpSecretKey fails { PgpError } {
     let pkts = parse_packets(raw)?
-    let has_primary = false
+    let acc = ParsedKeyAcc {}
     let primary_seed: [u8; 32] = [0u8; 32]
-    let primary_pub: [u8; 32] = [0u8; 32]
-    let primary_fpr: [u8; 20] = [0u8; 20]
-    let primary_created: u32 = 0u32
-    let has_subkey = false
     let sub_scalar_le: [u8; 32] = [0u8; 32]
-    let sub_pub: [u8; 32] = [0u8; 32]
-    let sub_fpr: [u8; 20] = [0u8; 20]
-    let sub_created: u32 = 0u32
-    let sub_kdf_hash: u8 = PGP_HASH_SHA256
-    let sub_kdf_sym: u8 = PGP_SYM_AES128
-    let user_id: str = ""
     let pub_wire = std.bytes.Bytes.new()
 
     for pkt in pkts {
-        if pkt.tag == PGP_TAG_SECRET_KEY && !has_primary {
+        if pkt.tag == PGP_TAG_SECRET_KEY && !acc.has_primary {
             let km = parse_key_packet_body(pkt.body.view_of(), true)?
             let .Some(seed) = km.secret_opt else { fail PgpError { msg: "missing primary secret seed" } }
             primary_seed = seed
-            primary_pub = km.pub32
-            primary_fpr = km.fpr
-            primary_created = km.created
-            has_primary = true
+            acc.set_primary(km)
             push_new_packet(mut pub_wire, PGP_TAG_PUBLIC_KEY, pkt.body.view_of()[0u64..km.pub_prefix_len])
-        } else if pkt.tag == PGP_TAG_SECRET_SUBKEY && !has_subkey {
+        } else if pkt.tag == PGP_TAG_SECRET_SUBKEY && !acc.has_subkey {
             let km = parse_key_packet_body(pkt.body.view_of(), true)?
             let .Some(sc) = km.secret_opt else { fail PgpError { msg: "missing subkey secret scalar" } }
             sub_scalar_le = sc
-            sub_pub = km.pub32
-            sub_fpr = km.fpr
-            sub_created = km.created
-            sub_kdf_hash = km.kdf_hash
-            sub_kdf_sym = km.kdf_sym
-            has_subkey = true
+            acc.set_subkey(km)
             push_new_packet(mut pub_wire, PGP_TAG_PUBLIC_SUBKEY, pkt.body.view_of()[0u64..km.pub_prefix_len])
         } else if pkt.tag == PGP_TAG_USER_ID {
-            if user_id.is_empty() {
-                user_id = (try std.text.from_utf8_slice(pkt.body.view_of())).ok() ?? ""
+            if acc.user_id.is_empty() {
+                acc.user_id = (try std.text.from_utf8_slice(pkt.body.view_of())).ok() ?? ""
             }
             push_new_packet(mut pub_wire, PGP_TAG_USER_ID, pkt.body.view_of())
         } else if pkt.tag == PGP_TAG_SIG {
             push_new_packet(mut pub_wire, PGP_TAG_SIG, pkt.body.view_of())
         }
     }
-    if !has_primary || !has_subkey {
+    if !acc.has_primary || !acc.has_subkey {
         fail PgpError { msg: "secret key missing Ed25519 primary or Curve25519 subkey" }
     }
     let copy = std.bytes.Bytes.with_capacity(raw.len())
@@ -857,16 +867,16 @@ pub fn pgp_parse_secret_key(raw: [u8]) -> PgpSecretKey fails { PgpError } {
         raw_secret_bytes: std.bytes.Bytes.into_vec(move copy),
         raw_public_bytes: std.bytes.Bytes.into_vec(move pub_wire),
         primary_seed,
-        primary_pub,
-        primary_fpr,
-        primary_created,
+        primary_pub: acc.primary_pub,
+        primary_fpr: acc.primary_fpr,
+        primary_created: acc.primary_created,
         sub_scalar_le,
-        sub_pub,
-        sub_fpr,
-        sub_created,
-        sub_kdf_hash,
-        sub_kdf_sym,
-        user_id,
+        sub_pub: acc.sub_pub,
+        sub_fpr: acc.sub_fpr,
+        sub_created: acc.sub_created,
+        sub_kdf_hash: acc.sub_kdf_hash,
+        sub_kdf_sym: acc.sub_kdf_sym,
+        user_id: acc.user_id,
     }
 }
 
@@ -938,16 +948,7 @@ priv fn build_pkesk_v3(
     if !recip.has_subkey {
         fail PgpError { msg: "recipient key has no Curve25519 encryption subkey" }
     }
-    let eph_priv = match (try std.sys.Random.bytes(32u64)) {
-        .Ok(v) if v.len() == 32u64 => {
-            let a: [u8; 32] = [0u8; 32]
-            for i in 0u64..32u64 { a[i] = v[i] }
-            a[0] = a[0] & 248u8
-            a[31] = (a[31] & 127u8) | 64u8
-            a
-        }
-        _ => fail PgpError { msg: "CSPRNG failed for ephemeral X25519 key" },
-    }
+    let eph_priv = random_x25519_scalar("CSPRNG failed for ephemeral X25519 key")?
     let eph_pub = std.crypto.x25519_public(eph_priv)
     let shared_z = match (try std.crypto.x25519_shared(eph_priv, recip.sub_pub)) {
         .Ok(z) => z,
@@ -1104,24 +1105,10 @@ pub fn pgp_encrypt_and_sign(
     lit.push_u32_be(created_unix_s)
     lit.push_bytes(plaintext)
 
-    let created_be: [u8; 4] = [
-        ((created_unix_s >> 24u32) & 0xffu32).to_u8(),
-        ((created_unix_s >> 16u32) & 0xffu32).to_u8(),
-        ((created_unix_s >> 8u32) & 0xffu32).to_u8(),
-        (created_unix_s & 0xffu32).to_u8(),
-    ]
-    let issuer_fpr_val: [u8; 21] = [0u8; 21]
-    issuer_fpr_val[0] = 4u8
-    for i in 0u64..20u64 { issuer_fpr_val[1u64 + i] = signer.primary_fpr[i] }
-
     let hashed_subs = std.bytes.Bytes.new()
-    push_subpacket(mut hashed_subs, 33u8, issuer_fpr_val)
-    push_subpacket(mut hashed_subs, 2u8, created_be)
+    push_v4_sig_meta_subpackets(mut hashed_subs, signer.primary_fpr, created_unix_s)
     for i in 0u64..recipients.len() {
-        let irf: [u8; 21] = [0u8; 21]
-        irf[0] = 4u8
-        for k in 0u64..20u64 { irf[1u64 + k] = recipients[i].primary_fpr[k] }
-        push_subpacket(mut hashed_subs, 35u8, irf)
+        push_subpacket(mut hashed_subs, 35u8, v4_fpr_subpacket(recipients[i].primary_fpr))
     }
     let unhashed_subs = std.bytes.Bytes.new()
     push_subpacket(mut unhashed_subs, 16u8, pgp_key_id(signer.primary_fpr))
