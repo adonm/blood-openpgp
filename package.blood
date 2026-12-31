@@ -11,4 +11,5 @@ Package {
         Batch { name: "openpgp", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
     ]
+    toolchain: "0.0.28"
 }
