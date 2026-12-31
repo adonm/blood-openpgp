@@ -1,5 +1,7 @@
 # blood-openpgp
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-openpgp.svg)](https://bloodpkg.org/pkg/adonm/blood-openpgp/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) OpenPGP v4 library (RFC 4880, RFC 6637, RFC 9580 SEIPD v1 & v2). Zero `unsafe`, zero FFI, zero runtime dependencies (`caps: [.Random]`).
 
 ## Features
